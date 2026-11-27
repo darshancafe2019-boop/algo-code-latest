@@ -34,32 +34,36 @@ def pg_env():
     original_url = getattr(config, "DATABASE_URL", None)
     original_provider = getattr(config, "DATABASE_PROVIDER", "sqlite")
     original_is_pg = getattr(config, "IS_POSTGRES", False)
-    
-    # Temporarily activate PostgreSQL mode for resilience test
-    os.environ["FORCE_SQLITE"] = "false"
-    config.FORCE_SQLITE = False
-    config.IS_POSTGRES = True
-    config.DATABASE_PROVIDER = "postgresql"
-    config.DATABASE_URL = getattr(config, "_CANONICAL_NEON_PG", None) or os.environ.get("DATABASE_URL")
-    os.environ["DATABASE_URL"] = config.DATABASE_URL
-    os.environ["DATABASE_PROVIDER"] = "postgresql"
-    
-    # Ensure pool is initialized
-    pool = db.get_db_pool()
-    if pool is None:
-        pytest.skip("PostgreSQL ConnectionPool not configured or reachable.")
 
-    yield pool
+    try:
+        # Temporarily activate PostgreSQL mode for resilience test
+        os.environ["FORCE_SQLITE"] = "false"
+        config.FORCE_SQLITE = False
+        config.IS_POSTGRES = True
+        config.DATABASE_PROVIDER = "postgresql"
+        config.DATABASE_URL = getattr(config, "_CANONICAL_NEON_PG", None) or os.environ.get("DATABASE_URL")
+        if config.DATABASE_URL:
+            os.environ["DATABASE_URL"] = config.DATABASE_URL
+        os.environ["DATABASE_PROVIDER"] = "postgresql"
 
-    # Restore
-    if original_force is not None:
-        os.environ["FORCE_SQLITE"] = original_force
-    config.FORCE_SQLITE = original_force == "true"
-    config.IS_POSTGRES = original_is_pg
-    config.DATABASE_PROVIDER = original_provider
-    if original_url:
-        config.DATABASE_URL = original_url
-        os.environ["DATABASE_URL"] = original_url
+        # Ensure pool is initialized
+        pool = db.get_db_pool()
+        if pool is None:
+            pytest.skip("PostgreSQL ConnectionPool not configured or reachable.")
+
+        yield pool
+    finally:
+        # Restore
+        if original_force is not None:
+            os.environ["FORCE_SQLITE"] = original_force
+        else:
+            os.environ.pop("FORCE_SQLITE", None)
+        config.FORCE_SQLITE = original_force == "true"
+        config.IS_POSTGRES = original_is_pg
+        config.DATABASE_PROVIDER = original_provider
+        if original_url:
+            config.DATABASE_URL = original_url
+            os.environ["DATABASE_URL"] = original_url
 
 
 def test_01_concurrent_neon_pool_checkouts(pg_env):

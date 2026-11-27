@@ -235,8 +235,8 @@ class ResendEmailProvider(BaseEmailProvider):
                         "text": text_content,
                         "html": html_content,
                     }) + "\n")
-            except Exception:
-                pass
+            except Exception as ex:
+                logger.warning("[OUTBOX_WRITE_ERROR] %s", ex)
             logger.info("[OTP] Local test recipient '%s' simulated sandbox delivery [ID: %s]", mask_email_address(clean_to), mock_id)
             return True, None, mock_id
 
@@ -244,7 +244,6 @@ class ResendEmailProvider(BaseEmailProvider):
         try:
             import urllib.request
             import urllib.error
-            import json
 
             t0 = time.monotonic()
             payload = {
@@ -280,8 +279,8 @@ class ResendEmailProvider(BaseEmailProvider):
             err_dict = {}
             try:
                 err_dict = json.loads(err_body)
-            except Exception:
-                pass
+            except Exception as ex:
+                logger.warning("[OUTBOX_WRITE_ERROR] %s", ex)
             err_msg = err_dict.get("message") or err_dict.get("error") or str(http_err)
             logger.error("[OTP] [RESEND_HTTP_ERROR] HTTP %d: %s", http_err.code, err_msg)
             return False, err_msg, None

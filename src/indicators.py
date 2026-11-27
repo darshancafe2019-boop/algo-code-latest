@@ -2,7 +2,7 @@ import threading
 import pandas as pd
 import numpy as np
 import logging
-from typing import Tuple, Dict, Optional, Any
+from typing import Tuple, Dict, List, Optional, Any
 from src import config
 
 logger = logging.getLogger("Indicators")

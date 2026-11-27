@@ -466,9 +466,10 @@ class QuantBotEngine:
             # Only generate automated entries when no position is open, trade limit not reached, and adequate price ticks exist
             if not open_pos and len(self._price_history) >= 4:
                 # Check max trades per day (filtered by current UTC date)
+                today_utc_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                 trade_count_row = conn.execute(
-                    "SELECT COUNT(*) FROM trades WHERE bot_id = ? AND date(timestamp) = date('now')",
-                    (self.bot_id,)
+                    "SELECT COUNT(*) FROM trades WHERE bot_id = ? AND CAST(timestamp AS TEXT) LIKE ?",
+                    (self.bot_id, f"{today_utc_prefix}%")
                 ).fetchone()
                 trades_today = int(trade_count_row[0]) if (trade_count_row and trade_count_row[0] is not None) else 0
                 effective_max = max_trades if self.exec_mode != "PAPER" else max(max_trades, 1000)

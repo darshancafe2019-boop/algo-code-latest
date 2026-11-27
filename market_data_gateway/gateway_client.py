@@ -20,7 +20,7 @@ import requests
 
 logger = logging.getLogger("MDGateway.Client")
 
-_DEFAULT_URL = os.environ.get("MARKET_GATEWAY_URL", "http://127.0.0.1:5051")
+_DEFAULT_URL = os.environ.get("MARKET_GATEWAY_URL") or os.environ.get("MARKET_DATA_GATEWAY_URL") or "http://127.0.0.1:5051"
 _GATEWAY_SECRET = os.environ.get("MARKET_GATEWAY_SECRET", "")
 _DEFAULT_TIMEOUT = 3.0  # seconds
 
@@ -45,9 +45,15 @@ class GatewayClient:
     """
 
     def __init__(self, base_url: Optional[str] = None, timeout: float = _DEFAULT_TIMEOUT):
-        raw_url = (base_url or os.environ.get("MARKET_GATEWAY_URL") or _DEFAULT_URL).strip().rstrip("/")
+        raw_url = (
+            base_url
+            or os.environ.get("MARKET_GATEWAY_URL")
+            or os.environ.get("MARKET_DATA_GATEWAY_URL")
+            or _DEFAULT_URL
+        ).strip().rstrip("/")
         if raw_url and not (raw_url.startswith("http://") or raw_url.startswith("https://")):
-            raw_url = f"http://{raw_url}"
+            scheme = "https" if raw_url.endswith(".onrender.com") else "http"
+            raw_url = f"{scheme}://{raw_url}"
         self._base_url = raw_url
         self._timeout = timeout
         self._secret = os.environ.get("MARKET_GATEWAY_SECRET", _GATEWAY_SECRET)

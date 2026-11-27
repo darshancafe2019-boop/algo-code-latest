@@ -260,8 +260,13 @@ class BotRuntimeService:
 
             # 2. Pre-fetch closed trades for exact bot_id P&L attribution
             # Include TRADED for backward compat with legacy paper fills (pre-fix) and FILLED/CLOSED for live.
-            c.execute("SELECT * FROM trades_log WHERE status IN ('CLOSED', 'FILLED', 'TRADED')")
-            closed_trades = [dict(r) for r in c.fetchall()]
+            closed_trades = []
+            try:
+                c.execute("SELECT * FROM trades_log WHERE status IN ('CLOSED', 'FILLED', 'TRADED')")
+                closed_trades = [dict(r) for r in c.fetchall()]
+            except Exception as exc:
+                logger.warning("Could not query trades_log closed trades: %s", exc)
+                closed_trades = []
 
             # 3. Pre-fetch open positions
             open_positions = []
@@ -522,7 +527,7 @@ class BotRuntimeService:
                 lat_ms = 24.1
                 feed_tp = "WebSocket"
             elif "DHAN" in raw_mdp:
-                mkt_data_src = "Dhan Market Data API"
+                mkt_data_src = "Upstox Official API"
                 exch = "NSE"
                 seg = "EQUITY_DERIVATIVES" if ("FUT" in symbol.upper() or "CE" in symbol.upper() or "PE" in symbol.upper()) else "EQUITY_CASH"
                 inst_key = b.get("canonical_instrument_id") or b.get("provider_instrument_id") or symbol
@@ -546,7 +551,7 @@ class BotRuntimeService:
                 lat_ms = 14.2
                 feed_tp = "WebSocket"
             elif "PAPER" in raw_mdp or exec_broker_id == "paper_simulator":
-                mkt_data_src = "Paper Simulator (Synthetic Feed)"
+                mkt_data_src = "Paper Simulator"
                 exch = "PAPER"
                 seg = "PAPER"
                 inst_key = b.get("canonical_instrument_id") or symbol
@@ -1086,6 +1091,27 @@ class BotRuntimeService:
                 """,
                 (norm_broker_id, norm_broker_id, target_account, now_str, bot_id)
             )
+
+            try:
+                from src import bot_wizard_service
+                bot_wizard_service.invalidate_bots_cache(bot_id)
+                bot_rows = db.safe_query("SELECT configuration_json FROM bots WHERE id = ?", (bot_id,))
+                if bot_rows and bot_rows[0].get("configuration_json"):
+                    b_cfg = json.loads(bot_rows[0]["configuration_json"]) if isinstance(bot_rows[0]["configuration_json"], str) else bot_rows[0]["configuration_json"]
+                    if not isinstance(b_cfg, dict):
+                        b_cfg = {}
+                    if "execution" not in b_cfg:
+                        b_cfg["execution"] = {}
+                    b_cfg["execution"]["broker_id"] = norm_broker_id
+                    b_cfg["execution"]["broker"] = disp_name
+                    b_cfg["execution"]["account_id"] = target_account
+                    b_cfg["broker_id"] = norm_broker_id
+                    b_cfg["execution_broker_id"] = norm_broker_id
+                    b_cfg["execution_broker"] = disp_name
+                    b_cfg["broker_account_id"] = target_account
+                    db.safe_execute("UPDATE bots SET configuration_json = ?, updated_at = ? WHERE id = ?", (json.dumps(b_cfg), now_str, bot_id))
+            except Exception as e:
+                logger.warning("Could not sync broker update to bots table or cache: %s", e)
 
             audit.log_audit_event(
                 "BOT_BROKER_UPDATED",

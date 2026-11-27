@@ -645,6 +645,7 @@ class DhanBrokerAdapter(BrokerAdapter):
             and not getattr(config, "DHAN_PAPER_MODE", True)
             and self.is_authenticated
         )
+        trading_mode = "LIVE" if is_live_allowed else "PAPER"
         basket_id = f"DHAN-BASKET-{uuid.uuid4().hex[:8].upper()}"
         legs = order_payload.get("legs", [])
         results = []

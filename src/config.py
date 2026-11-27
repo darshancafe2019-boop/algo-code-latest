@@ -256,7 +256,6 @@ MASTER_LIVE_TRADING = os.getenv("MASTER_LIVE_TRADING", "false").lower() == "true
 # Server-side in-memory safety state (Resets to False on launch/restart)
 LIVE_TRADING_ARMED: bool = False
 POSITION_MISMATCH_LOCKED: bool = False
-KILL_SWITCH_FILE = DATA_DIR / "KILL_SWITCH"
 GLOBAL_KILL_SWITCH: bool = False
 
 REQUIRE_SIGNAL_APPROVAL = os.getenv("REQUIRE_SIGNAL_APPROVAL", "true").lower() == "true"

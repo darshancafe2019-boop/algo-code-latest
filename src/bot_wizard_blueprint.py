@@ -25,37 +25,8 @@ bot_wizard_blueprint = Blueprint("bot_wizard", __name__)
 
 # ── BOTS FLEET & SNAPSHOTS ─────────────────────────────────────────────────────
 
-@bot_wizard_blueprint.route("/api/bots", methods=["GET"])
-def list_bots_api():
-    try:
-        bots = bot_wizard_service.list_bots()
-        # Compute summary metrics
-        total = len(bots)
-        active = sum(1 for b in bots if b.get("status") in ("RUNNING", "ACTIVE", "READY"))
-        stopped = sum(1 for b in bots if b.get("status") == "STOPPED")
-        daily_pnl = sum(float(b.get("pnl", {}).get("daily", 0.0)) for b in bots)
-
-        metrics = {
-            "total_bots": total,
-            "active_bots": active,
-            "stopped_bots": stopped,
-            "total_pnl": daily_pnl,
-            "running_capital": sum(float(b.get("risk", {}).get("max_loss_per_trade", 1000.0)) for b in bots),
-        }
-
-        # Dual-schema response for both source and legacy destination consumers
-        return jsonify({
-            "success": True,
-            "status": "success",
-            "data": bots,
-            "bots": bots,
-            "metrics": metrics,
-            "total": total,
-            "total_bots": total,
-        })
-    except Exception as e:
-        logger.error(f"Error listing bots: {e}")
-        return jsonify({"success": False, "status": "error", "error": {"code": "FETCH_FAILED", "message": str(e)}}), 500
+# Note: GET /api/bots is authoritatively handled by api_bots_list in dashboard.py
+# with canonical runtime fleet snapshots and complete source/broker attribution.
 
 
 
@@ -72,8 +43,8 @@ def get_bot_details_api(bot_id: str):
 
 
 @bot_wizard_blueprint.route("/api/bots/run-all", methods=["POST"])
-@bot_wizard_blueprint.route("/api/bots/start-all", methods=["POST"])
 def run_all_bots_api():
+    # Note: POST /api/bots/start-all is authoritatively handled by bot_management_blueprint.api_bots_start_all
     try:
         res = bot_wizard_service.start_all_bots()
         return jsonify({"success": True, "status": "success", "data": res, **res})
@@ -109,7 +80,7 @@ def delete_bot_api(bot_id: str):
             res = bot_wizard_service.delete_all_bots(force=True)
             return jsonify({"success": True, "status": "success", "data": res, **res})
         bot_wizard_service.delete_bot(bot_id)
-        return jsonify({"success": True, "data": {"bot_id": bot_id, "deleted": True}})
+        return jsonify({"success": True, "status": "success", "data": {"bot_id": bot_id, "deleted": True}})
     except Exception as e:
         return jsonify({"success": False, "error": {"code": "DELETE_FAILED", "message": str(e)}}), 500
 

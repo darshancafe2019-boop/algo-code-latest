@@ -53,6 +53,12 @@ def normalize_symbol(raw_symbol: Optional[str]) -> str:
         if cleaned == idx or cleaned == f"{idx}/USDT":
             return idx
 
+    # Handle concatenated crypto symbols e.g. "BTCUSDT" -> "BTC/USDT"
+    for q in ["USDT", "USDC", "BUSD", "USD", "INR"]:
+        if cleaned.endswith(q) and len(cleaned) > len(q):
+            base = cleaned[:-len(q)]
+            return f"{base}/{q}"
+
     # Default pair
     return f"{cleaned}/USDT"
 

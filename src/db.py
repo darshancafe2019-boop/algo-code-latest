@@ -1,3 +1,4 @@
+import atexit
 import copy
 import os
 import json
@@ -64,6 +65,7 @@ def translate_sqlite_sql_to_postgres(sql: str) -> str:
     pg_sql = re.sub(r'\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b', 'SERIAL PRIMARY KEY', pg_sql, flags=re.IGNORECASE)
     pg_sql = re.sub(r'\bAUTOINCREMENT\b', '', pg_sql, flags=re.IGNORECASE)
     pg_sql = re.sub(r'\bdatetime\s*\(\s*[\'"]now[\'"]\s*\)', 'CURRENT_TIMESTAMP', pg_sql, flags=re.IGNORECASE)
+    pg_sql = re.sub(r'\bdate\s*\(\s*[\'"]now[\'"]\s*\)', 'CURRENT_DATE', pg_sql, flags=re.IGNORECASE)
     
     # 2c. SQLite TOTAL(...) aggregate translation -> PostgreSQL COALESCE(SUM(...), 0.0)
     total_pattern = re.compile(r'\bTOTAL\s*\(', re.IGNORECASE)
@@ -337,19 +339,68 @@ _pg_pool = None
 _pg_pool_lock = threading.Lock()
 _pg_circuit_broken_until = 0.0
 _pg_consecutive_failures = 0
+_pg_pool_consecutive_timeouts = 0
+_pg_pool_last_usage_ms = -1
+_pg_pool_last_recycle_at = 0.0
+_pg_pool_atexit_registered = False
+
+
+def _close_pg_pool_on_exit() -> None:
+    """Cleanly closes the PostgreSQL connection pool on process exit to prevent shutdown warnings."""
+    global _pg_pool
+    pool_to_close = None
+    with _pg_pool_lock:
+        if _pg_pool is not None:
+            pool_to_close = _pg_pool
+            _pg_pool = None
+    if pool_to_close is not None:
+        try:
+            pool_to_close.close(timeout=2.0)
+        except Exception:
+            pass
 
 
 def _is_pg_pool_timeout(exc: Exception) -> bool:
+    """Detects PoolTimeout and triggers safe self-healing pool recycle if pool is genuinely wedged."""
+    global _pg_pool, _pg_pool_consecutive_timeouts, _pg_pool_last_usage_ms, _pg_pool_last_recycle_at
     is_timeout = type(exc).__name__ == "PoolTimeout"
-    if is_timeout and _pg_pool is not None and hasattr(_pg_pool, "_waiting") and hasattr(_pg_pool, "_lock"):
+    if not is_timeout:
+        return False
+
+    old_pool = None
+    with _pg_pool_lock:
+        _pg_pool_consecutive_timeouts += 1
+        if _pg_pool is not None:
+            try:
+                stats = _pg_pool.get_stats() if hasattr(_pg_pool, "get_stats") else {}
+                avail = stats.get("pool_available", 1)
+                usage_ms = stats.get("usage_ms", -1)
+                now = time.monotonic()
+                usage_stalled = (_pg_pool_last_usage_ms >= 0 and usage_ms == _pg_pool_last_usage_ms)
+                _pg_pool_last_usage_ms = usage_ms
+                if (
+                    avail == 0
+                    and _pg_pool_consecutive_timeouts >= 5
+                    and usage_stalled
+                    and (now - _pg_pool_last_recycle_at) >= 60.0
+                ):
+                    old_pool = _pg_pool
+                    _pg_pool = None
+                    _pg_pool_consecutive_timeouts = 0
+                    _pg_pool_last_recycle_at = now
+                    logger.warning(
+                        "PG_POOL_WEDGED_RECYCLE: Recycling stalled PostgreSQL pool (usage_ms=%s, available=0).",
+                        usage_ms,
+                    )
+            except Exception:
+                pass
+
+    if old_pool is not None:
         try:
-            with _pg_pool._lock:
-                active_waiting = [w for w in _pg_pool._waiting if not (getattr(w, "conn", None) or getattr(w, "error", None))]
-                _pg_pool._waiting.clear()
-                _pg_pool._waiting.extend(active_waiting)
+            old_pool.close(timeout=2.0)
         except Exception:
             pass
-    return is_timeout
+    return True
 
 
 def _trip_pg_circuit_breaker(duration_sec: float = 60.0, reason: str = ""):
@@ -389,8 +440,9 @@ def _trip_pg_circuit_breaker(duration_sec: float = 60.0, reason: str = ""):
 
 def _record_pg_success():
     """Resets PostgreSQL failure counter on successful operation."""
-    global _pg_consecutive_failures
+    global _pg_consecutive_failures, _pg_pool_consecutive_timeouts
     _pg_consecutive_failures = 0
+    _pg_pool_consecutive_timeouts = 0
 
 
 _direct_pg_semaphore = threading.Semaphore(4)
@@ -445,6 +497,7 @@ def _acquire_direct_pg_connection(timeout: float = 3.0):
         import psycopg
         conn = psycopg.connect(
             clean_url,
+            autocommit=True,
             connect_timeout=min(int(timeout), 4),
             keepalives=1,
             keepalives_idle=30,
@@ -493,6 +546,7 @@ def _fast_check_connection(conn) -> None:
                     else:
                         with conn.cursor() as cur:
                             cur.execute("SELECT 1;")
+                        conn.rollback()
         except Exception as sel_err:
             try:
                 conn.close()
@@ -508,6 +562,7 @@ def _fast_check_connection(conn) -> None:
             else:
                 with conn.cursor() as cur:
                     cur.execute("SELECT 1;")
+                conn.rollback()
             setattr(conn, "_last_checked_at", now)
         else:
             setattr(conn, "_last_checked_at", now)
@@ -547,7 +602,7 @@ def _get_pg_clean_url() -> Optional[str]:
 
 def get_db_pool():
     """Returns the single central PostgreSQL ConnectionPool or None if disabled/circuit-broken."""
-    global _pg_pool, _pg_circuit_broken_until
+    global _pg_pool, _pg_circuit_broken_until, _pg_pool_atexit_registered
     if os.getenv("FORCE_SQLITE", "false").lower() == "true" or not getattr(config, "IS_POSTGRES", False):
         return None
     if not getattr(config, "IS_PRODUCTION", False) and time.time() < _pg_circuit_broken_until:
@@ -581,6 +636,9 @@ def get_db_pool():
                             "keepalives_count": 3,
                         }
                     )
+                    if not _pg_pool_atexit_registered:
+                        atexit.register(_close_pg_pool_on_exit)
+                        _pg_pool_atexit_registered = True
                     logger.info("Initialized cloud-hardened PostgreSQL ConnectionPool (min=%d, max=%d, check=fast, idle=45s)", min_conns, max_conns)
                 except Exception as e:
                     logger.exception("Failed to initialize PostgreSQL ConnectionPool: %s", e)
@@ -599,17 +657,8 @@ def get_db_pool_stats() -> Dict[str, Any]:
             "status": "IDLE",
         }
     try:
-        if hasattr(pool, "_waiting") and hasattr(pool, "_lock"):
-            try:
-                with pool._lock:
-                    active_waiting = [w for w in pool._waiting if not (getattr(w, "conn", None) or getattr(w, "error", None))]
-                    if len(active_waiting) != len(pool._waiting):
-                        pool._waiting.clear()
-                        pool._waiting.extend(active_waiting)
-            except Exception:
-                pass
         stats = pool.get_stats() if hasattr(pool, "get_stats") else {}
-        active_waiting_count = len(getattr(pool, "_waiting", [])) if hasattr(pool, "_waiting") else stats.get("requests_waiting", 0)
+        active_waiting_count = int(stats.get("requests_waiting", 0) or 0)
         direct_active = 4 - _direct_pg_semaphore._value if hasattr(_direct_pg_semaphore, "_value") else 0
         p_size = stats.get("pool_size", 0)
         p_avail = stats.get("pool_available", 0)
@@ -637,14 +686,12 @@ def get_db_pool_stats() -> Dict[str, Any]:
 
 
 def get_pg_connection():
-    """Legacy compatibility: returns a PostgreSQL connection from the pool."""
+    """Legacy compatibility: returns a wrapped PostgreSQL connection from the pool."""
     pool = get_db_pool()
     if pool is not None:
-        return pool.getconn(timeout=5.0)
-    if getattr(config, "IS_POSTGRES", False) and getattr(config, "DATABASE_URL", None):
-        import psycopg
-        clean_url = str(config.DATABASE_URL).strip().strip("'\"")
-        return psycopg.connect(clean_url, connect_timeout=5)
+        return PooledPostgresConnectionAdapter(pool.getconn(timeout=5.0), pool)
+    if getattr(config, "IS_POSTGRES", False) and _get_pg_clean_url():
+        return PostgresConnectionAdapter(_acquire_direct_pg_connection(timeout=5.0))
     raise RuntimeError("PostgreSQL disabled/unavailable")
 
 
@@ -6549,6 +6596,7 @@ def log_system_health(
 
 def log_daily_statistics(stats: Dict[str, Any]) -> None:
     """Persist a daily summary snapshot."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6572,9 +6620,14 @@ def log_daily_statistics(stats: Dict[str, Any]) -> None:
             ),
         )
         conn.commit()
-        conn.close()
     except Exception as exc:
         logger.error("Error logging daily statistics: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def backup_database() -> Optional[Path]:
@@ -6611,6 +6664,7 @@ def check_database_integrity() -> Tuple[bool, str]:
 
 def get_todays_pnl(symbol: str = config.SYMBOL) -> float:
     """Aggregate finalized PnL for trades closed today (UTC)."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6624,17 +6678,23 @@ def get_todays_pnl(symbol: str = config.SYMBOL) -> float:
             (symbol, f"{today_date_str}%"),
         )
         row = cursor.fetchone()
-        conn.close()
         total_pnl = row["total_pnl"] if row else None
         return float(total_pnl) if total_pnl is not None else 0.0
     except Exception as exc:
         logger.error("Error getting today's PnL from DB: %s", exc)
         return 0.0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_daily_summary_stats() -> dict:
     """Retrieve execution stats for the last 24 hours (UTC)."""
     stats = {"cycles_run": 0, "signals_fired": [], "errors_count": 0}
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6648,15 +6708,21 @@ def get_daily_summary_stats() -> dict:
         cursor.execute("SELECT COUNT(*) as count FROM system_errors WHERE timestamp >= ?", (day_ago,))
         row = cursor.fetchone()
         stats["errors_count"] = int(row["count"]) if row and row["count"] is not None else 0
-        conn.close()
     except Exception as exc:
         logger.error("Error fetching daily summary stats: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return stats
 
 
 def update_server_heartbeat() -> None:
     """Touch server heartbeat record every cycle."""
     for attempt in range(3):
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
@@ -6668,12 +6734,17 @@ def update_server_heartbeat() -> None:
             else:
                 cursor.execute("INSERT OR REPLACE INTO system_session (id, server_start_time, last_heartbeat, last_seen_at, status) VALUES (1, ?, ?, ?, 'ACTIVE')", (now_str, now_str, now_str))
             conn.commit()
-            conn.close()
             break
         except Exception as exc:
             if attempt == 2:
                 logger.debug("Server heartbeat update retry skipped: %s", exc)
             time.sleep(0.1)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 @with_db_retry(max_retries=5)
@@ -6830,24 +6901,26 @@ def seed_default_bots_if_empty() -> int:
         ]
 
         conn = get_connection()
-        c = conn.cursor()
-        for b in default_bots:
-            c.execute(
-                """
-                INSERT OR IGNORE INTO bot_instances (
-                    id, name, symbol, asset_class, timeframe, strategy,
-                    allocated_capital, current_equity, execution_mode, status,
-                    created_at, updated_at, config_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
-                """,
-                (
-                    b["id"], b["name"], b["symbol"], b["asset_class"], b["timeframe"], b["strategy"],
-                    b["allocated_capital"], b["allocated_capital"], b["execution_mode"], b["status"],
-                    now_str, now_str
+        try:
+            c = conn.cursor()
+            for b in default_bots:
+                c.execute(
+                    """
+                    INSERT OR IGNORE INTO bot_instances (
+                        id, name, symbol, asset_class, timeframe, strategy,
+                        allocated_capital, current_equity, execution_mode, status,
+                        created_at, updated_at, config_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+                    """,
+                    (
+                        b["id"], b["name"], b["symbol"], b["asset_class"], b["timeframe"], b["strategy"],
+                        b["allocated_capital"], b["allocated_capital"], b["execution_mode"], b["status"],
+                        now_str, now_str
+                    )
                 )
-            )
-        conn.commit()
-        conn.close()
+            conn.commit()
+        finally:
+            conn.close()
         return len(default_bots)
     except Exception as e:
         logger.warning(f"Default bot fleet seed notice: {e}")
@@ -6874,10 +6947,12 @@ def compute_bot_health(
 
     if bot_dict is None:
         conn = get_connection()
-        c = conn.cursor()
-        c.execute("SELECT * FROM bot_instances WHERE id = ?", (bot_id,))
-        row = c.fetchone()
-        conn.close()
+        try:
+            c = conn.cursor()
+            c.execute("SELECT * FROM bot_instances WHERE id = ?", (bot_id,))
+            row = c.fetchone()
+        finally:
+            conn.close()
         if not row:
             return {
                 "bot_id": bot_id,
@@ -8572,32 +8647,6 @@ def get_universe_summary_stats_legacy() -> Dict[str, Any]:
     return stats
 
 
-def get_top_market_opportunities(limit: int = 10) -> list[Dict[str, Any]]:
-    """Retrieve top ranked opportunities sorted by strategy & momentum score."""
-    opps = []
-    try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT * FROM market_universe
-            WHERE trading_status = 'ACTIVE'
-            ORDER BY (volatility_score * 0.4 + momentum_score * 0.6) DESC
-            LIMIT ?
-            """,
-            (limit,)
-        )
-        rows = cursor.fetchall()
-        for r in rows:
-            d = dict(r)
-            d["strategy_score"] = round(float(d.get("momentum_score") or 50.0) * 0.7 + float(d.get("volatility_score") or 50.0) * 0.3, 1)
-            opps.append(d)
-        conn.close()
-    except Exception as exc:
-        logger.error(f"Error fetching top market opportunities: {exc}")
-    return opps
-
-
 def batch_update_universe_controls(
     category: str,
     control_name: str,
@@ -9767,6 +9816,7 @@ def log_standard_bot_event(
         "metadata": meta
     }
 
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -9790,9 +9840,14 @@ def log_standard_bot_event(
             (now_utc, bot_id, event_type, event_type, message, json.dumps(meta))
         )
         conn.commit()
-        conn.close()
     except Exception as e:
         logger.error(f"Error inserting standard bot event: {e}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     return event_payload
 

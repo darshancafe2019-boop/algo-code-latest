@@ -106,13 +106,19 @@ const YAHOO_SYMBOLS_MAP: Record<string, string> = {
   "^BSESN": "SENSEX",
   "RELIANCE.NS": "RELIANCE",
   "TCS.NS": "TCS",
+  "HDFCBANK.NS": "HDFCBANK",
+  "ICICIBANK.NS": "ICICIBANK",
+  "INFY.NS": "INFY",
+  "SBIN.NS": "SBIN",
   "EURUSD=X": "EUR/USD",
   "USDINR=X": "USD/INR",
   "GBPUSD=X": "GBP/USD",
   "JPY=X": "USD/JPY",
   "GC=F": "GOLD",
   "AAPL": "AAPL",
+  "MSFT": "MSFT",
   "NVDA": "NVDA",
+  "TSLA": "TSLA",
 };
 
 // Background real market refresher
@@ -122,12 +128,18 @@ export async function refreshRealMarketData(targetSymbols?: string[]): Promise<v
   if (!targetSymbols && now - lastFetchTime < 3000) return; // cache for 3s
   if (!targetSymbols) lastFetchTime = now;
 
-  // 1. Fetch Binance Crypto
+  // 1. Fetch Binance Crypto (scoped to tracked pairs instead of full 2500+ symbol feed)
   try {
-    const binanceRes = await fetch("https://api.binance.com/api/v3/ticker/24hr", {
-      signal: AbortSignal.timeout(2000),
-      cache: "no-store",
-    });
+    const binanceSymbols = encodeURIComponent(
+      JSON.stringify(["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"])
+    );
+    const binanceRes = await fetch(
+      `https://api.binance.com/api/v3/ticker/24hr?symbols=${binanceSymbols}`,
+      {
+        signal: AbortSignal.timeout(2000),
+        cache: "no-store",
+      }
+    );
     if (binanceRes.ok) {
       const data = await binanceRes.json();
       const cryptoMap: Record<string, string> = {

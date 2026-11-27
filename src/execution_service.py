@@ -336,7 +336,8 @@ class OrderExecutionService:
             return False, f"EXCEEDS_MAX_ORDER_VALUE: Requested ${order_cost:,.2f} > max ${max_order_limit:,.2f}"
 
         # 7. DailyLossCheck
-        todays_stats = _execute_query("SELECT daily_pnl FROM daily_statistics WHERE date_key = DATE('now')")
+        today_date_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        todays_stats = _execute_query("SELECT daily_pnl FROM daily_statistics WHERE date_key = ?", (today_date_key,))
         daily_pnl = todays_stats[0].get("daily_pnl", 0.0) if todays_stats else 0.0
         if daily_pnl <= -abs(config.MAX_DAILY_LOSS):
             return False, f"DAILY_LOSS_LIMIT_REACHED: Daily PnL ${daily_pnl:,.2f} reached limit -${config.MAX_DAILY_LOSS:,.2f}"

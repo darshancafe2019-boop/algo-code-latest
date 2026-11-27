@@ -13,21 +13,59 @@ import os
 from typing import Dict, Any
 
 
+def _resolve_gateway_http_url(raw_url: str, default_host: str, default_port: int) -> str:
+    """Normalizes internal/cloud Market Data Gateway HTTP URL from environment variables."""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        cleaned = f"http://{default_host}:{default_port}"
+    elif not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        scheme = "https" if cleaned.endswith(".onrender.com") else "http"
+        cleaned = f"{scheme}://{cleaned}"
+    if "localhost" in cleaned:
+        cleaned = cleaned.replace("localhost", "127.0.0.1")
+    return cleaned
+
+
+def _resolve_gateway_ws_url(raw_ws_url: str, http_base_url: str) -> str:
+    """Resolves Market Data Gateway WebSocket URL, deriving from HTTP URL if omitted."""
+    cleaned = (raw_ws_url or "").strip().rstrip("/")
+    if not cleaned:
+        if http_base_url.startswith("https://"):
+            cleaned = f"wss://{http_base_url[len('https://'):]}/ws"
+        elif http_base_url.startswith("http://"):
+            cleaned = f"ws://{http_base_url[len('http://'):]}/ws"
+        else:
+            cleaned = f"ws://{http_base_url}/ws"
+    elif cleaned.startswith("http://"):
+        cleaned = "ws://" + cleaned[len("http://"):]
+    elif cleaned.startswith("https://"):
+        cleaned = "wss://" + cleaned[len("https://"):]
+    elif not (cleaned.startswith("ws://") or cleaned.startswith("wss://")):
+        scheme = "wss" if cleaned.endswith(".onrender.com") else "ws"
+        cleaned = f"{scheme}://{cleaned}"
+    if "localhost" in cleaned:
+        cleaned = cleaned.replace("localhost", "127.0.0.1")
+    return cleaned
+
+
 class GatewayConfig:
     """Canonical Gateway and Internal Service Configuration."""
 
     GATEWAY_HOST: str = os.getenv("MARKET_GATEWAY_HOST", "127.0.0.1")
     GATEWAY_PORT: int = int(os.getenv("MARKET_GATEWAY_PORT", "5051"))
-    
-    # Internal HTTP Base URL (Strict IPv4 to prevent ::1 macOS lookup issues)
-    HTTP_BASE_URL: str = os.getenv("MARKET_DATA_GATEWAY_URL", f"http://{GATEWAY_HOST}:{GATEWAY_PORT}")
-    if "localhost" in HTTP_BASE_URL:
-        HTTP_BASE_URL = HTTP_BASE_URL.replace("localhost", "127.0.0.1")
+
+    # Internal/Cloud HTTP Base URL (Honors Render MARKET_GATEWAY_URL and explicit MARKET_DATA_GATEWAY_URL)
+    HTTP_BASE_URL: str = _resolve_gateway_http_url(
+        os.getenv("MARKET_DATA_GATEWAY_URL") or os.getenv("MARKET_GATEWAY_URL", ""),
+        GATEWAY_HOST,
+        GATEWAY_PORT,
+    )
 
     # WebSocket Base URL
-    WS_BASE_URL: str = os.getenv("MARKET_DATA_GATEWAY_WS_URL", f"ws://{GATEWAY_HOST}:{GATEWAY_PORT}/ws")
-    if "localhost" in WS_BASE_URL:
-        WS_BASE_URL = WS_BASE_URL.replace("localhost", "127.0.0.1")
+    WS_BASE_URL: str = _resolve_gateway_ws_url(
+        os.getenv("MARKET_DATA_GATEWAY_WS_URL") or os.getenv("MARKET_GATEWAY_WS_URL", ""),
+        HTTP_BASE_URL,
+    )
 
     # Health URL
     HEALTH_URL: str = f"{HTTP_BASE_URL}/health"

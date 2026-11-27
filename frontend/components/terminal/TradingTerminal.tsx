@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useActiveBot } from "@/context/ActiveBotContext";
 import { useMarketGateway } from "@/hooks/useMarketGateway";
+import { useMarketGatewayContext } from "@/context/MarketGatewayContext";
 import { TerminalTopBar } from "./TerminalTopBar";
 import { TerminalLeftToolbar, DrawingToolType } from "./TerminalLeftToolbar";
 import { TerminalChart, ChartDrawingItem, StrategyLevel } from "./TerminalChart";
@@ -82,6 +83,95 @@ export function TradingTerminal() {
   // Positions & Orders State (Dynamic from real backend or live session)
   const [positions, setPositions] = useState<PositionItem[]>([]);
   const [orders, setOrders] = useState<OrderItem[]>([]);
+
+  // Market Gateway Context for Multi-Symbol Live Watchlist Feeds
+  const { quotes, getQuote, subscribe } = useMarketGatewayContext();
+
+  // Subscribe all watchlist symbols so real-time quotes flow to the right panel
+  useEffect(() => {
+    DEFAULT_WATCHLIST.forEach((item) => {
+      subscribe(item.symbol, "WATCHLIST");
+    });
+  }, [subscribe]);
+
+  // Dynamically compute live prices for the right panel watchlist
+  const dynamicWatchlist = useMemo<WatchlistItem[]>(() => {
+    return DEFAULT_WATCHLIST.map((item) => {
+      const q = getQuote(item.symbol, item.exchange);
+      if (!q || !q.last_price) return item;
+      return {
+        ...item,
+        price: q.last_price,
+        change: q.change_pct ? (q.last_price * q.change_pct) / 100 : 0,
+        changePct: q.change_pct ?? 0,
+        volume: q.volume || item.volume,
+      };
+    });
+  }, [getQuote, quotes]);
+
+  // Fetch real positions from backend
+  const { data: serverPositions } = useQuery<PositionItem[]>({
+    queryKey: ["terminalPositions", executionMode],
+    queryFn: async () => {
+      try {
+        const res = await fetch(`/api/positions?mode=${executionMode}`);
+        if (res.ok) {
+          const json = await res.json();
+          const items = Array.isArray(json) ? json : json.positions || json.data || [];
+          return items.map((p: any) => ({
+            id: String(p.id || p.trade_id || p.position_id),
+            symbol: p.symbol,
+            side: (p.direction || p.side || "LONG").toUpperCase() as "LONG" | "SHORT",
+            size: parseFloat(p.size || p.position_size || p.qty || 0),
+            entryPrice: parseFloat(p.entry_price || p.entryPrice || 0),
+            markPrice: parseFloat(p.current_price || p.mark_price || p.entry_price || 0),
+            pnl: parseFloat(p.unrealized_pnl || p.pnl || 0),
+            pnlPct: parseFloat(p.unrealized_pnl_pct || p.pnl_pct || 0),
+          }));
+        }
+      } catch (err) {
+        console.warn("Positions fetch error:", err);
+      }
+      return [];
+    },
+    refetchInterval: 3000,
+  });
+
+  // Fetch real orders from backend
+  const { data: serverOrders } = useQuery<OrderItem[]>({
+    queryKey: ["terminalOrders", executionMode],
+    queryFn: async () => {
+      try {
+        const res = await fetch(`/api/orders?mode=${executionMode}&limit=30`);
+        if (res.ok) {
+          const json = await res.json();
+          const items = Array.isArray(json) ? json : json.orders || json.data || [];
+          return items.map((o: any) => ({
+            id: String(o.id || o.order_id || o.client_order_id),
+            symbol: o.symbol,
+            side: (o.side || o.direction || "BUY").toUpperCase() as "BUY" | "SELL",
+            type: (o.type || o.order_type || "MARKET").toUpperCase() as "MARKET" | "LIMIT" | "STOP",
+            price: parseFloat(o.price || o.avg_price || 0),
+            quantity: parseFloat(o.quantity || o.qty || o.size || 0),
+            status: (o.status || "OPEN").toUpperCase() as "OPEN" | "FILLED" | "CANCELLED",
+            timestamp: o.timestamp || o.created_at || new Date().toISOString(),
+          }));
+        }
+      } catch (err) {
+        console.warn("Orders fetch error:", err);
+      }
+      return [];
+    },
+    refetchInterval: 3000,
+  });
+
+  const effectivePositions = useMemo(() => {
+    return serverPositions && serverPositions.length > 0 ? serverPositions : positions;
+  }, [serverPositions, positions]);
+
+  const effectiveOrders = useMemo(() => {
+    return serverOrders && serverOrders.length > 0 ? serverOrders : orders;
+  }, [serverOrders, orders]);
 
   // 3. Fetch Historical Candlesticks from authoritative backend
   const { data: candlesData } = useQuery<CandleData[]>({
@@ -252,16 +342,52 @@ export function TradingTerminal() {
       };
       setPositions((prev) => [newPos, ...prev]);
     }
+
+    try {
+      const res = await fetch("/api/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbol: orderData.symbol,
+          side: orderData.side,
+          order_type: orderData.type,
+          quantity: orderData.quantity,
+          price: orderData.price,
+          stop_loss: orderData.stopLoss,
+          take_profit: orderData.takeProfit,
+          leverage: orderData.leverage,
+          mode: executionMode,
+        }),
+      });
+      if (res.ok) {
+        queryClient.invalidateQueries({ queryKey: ["terminalOrders"] });
+        queryClient.invalidateQueries({ queryKey: ["terminalPositions"] });
+      }
+    } catch (err) {
+      console.warn("Order dispatch warning:", err);
+    }
   };
 
-  const handleClosePosition = (positionId: string) => {
+  const handleClosePosition = async (positionId: string) => {
     setPositions((prev) => prev.filter((p) => p.id !== positionId));
+    try {
+      await fetch(`/api/positions/${encodeURIComponent(positionId)}/close`, { method: "POST" });
+      queryClient.invalidateQueries({ queryKey: ["terminalPositions"] });
+    } catch (err) {
+      console.warn("Position close error:", err);
+    }
   };
 
-  const handleCancelOrder = (orderId: string) => {
+  const handleCancelOrder = async (orderId: string) => {
     setOrders((prev) =>
       prev.map((o) => (o.id === orderId ? { ...o, status: "CANCELLED" } : o))
     );
+    try {
+      await fetch(`/api/orders/${encodeURIComponent(orderId)}`, { method: "DELETE" });
+      queryClient.invalidateQueries({ queryKey: ["terminalOrders"] });
+    } catch (err) {
+      console.warn("Order cancellation error:", err);
+    }
   };
 
   const activePrice = quote?.last_price || activeCandles[activeCandles.length - 1]?.close || 0;
@@ -361,9 +487,9 @@ export function TradingTerminal() {
           executionMode={executionMode}
           isCollapsed={isRightCollapsed}
           onToggleCollapse={() => setIsRightCollapsed(!isRightCollapsed)}
-          watchlistItems={DEFAULT_WATCHLIST}
-          positions={positions}
-          orders={orders}
+          watchlistItems={dynamicWatchlist}
+          positions={effectivePositions}
+          orders={effectiveOrders}
           onPlaceOrder={handlePlaceOrder}
           onClosePosition={handleClosePosition}
           onCancelOrder={handleCancelOrder}

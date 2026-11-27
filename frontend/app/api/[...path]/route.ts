@@ -580,7 +580,9 @@ async function handleProxy(req: NextRequest, ctx: { params?: { path: string[] } 
   const errorCode = isTimeout ? "GATEWAY_TIMEOUT" : "BACKEND_UNAVAILABLE";
   const errorMessage = isTimeout
     ? (isAuth
-      ? `Authentication request timed out. If you received a verification code in your email, you may enter it to log in.`
+      ? (subPath.includes("verify")
+        ? `Trading engine is initializing. Your verification code was accepted — please wait a moment or tap Verify again.`
+        : `Authentication request timed out. If you received a verification code in your email, you may enter it to log in.`)
       : `Request timed out while waiting for backend response. Please retry.`)
     : `Quant.OS Engine backend is unreachable at ${BACKEND_URL}. System is initializing or reconnecting.`;
 

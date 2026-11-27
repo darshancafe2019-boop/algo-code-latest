@@ -516,15 +516,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
 
           if (targetEmail) {
-            const { data: sbAuthData, error: sbError } = await sb.auth.verifyOtp({
-              email: targetEmail,
-              token: otp.trim(),
-              type: "email",
-            });
+            let sbAccessToken = "";
+            let sbVerificationError: any = null;
 
-            if (!sbError && sbAuthData?.session?.access_token) {
-              const sbAccessToken = sbAuthData.session.access_token;
+            // Check if Supabase client already holds a verified session from an earlier attempt
+            try {
+              const { data: existingSbSession } = await sb.auth.getSession();
+              if (existingSbSession?.session?.access_token) {
+                sbAccessToken = existingSbSession.session.access_token;
+              }
+            } catch { }
 
+            // If no active session, perform the single-use OTP verification with Supabase
+            if (!sbAccessToken && otp.trim()) {
+              const { data: sbAuthData, error: sbError } = await sb.auth.verifyOtp({
+                email: targetEmail,
+                token: otp.trim(),
+                type: "email",
+              });
+
+              if (!sbError && sbAuthData?.session?.access_token) {
+                sbAccessToken = sbAuthData.session.access_token;
+              } else if (sbError) {
+                // If Supabase reports OTP expired/consumed, check if we previously persisted the verified token
+                const cachedToken = typeof window !== "undefined" ? localStorage.getItem("quantos_supabase_access_token") : null;
+                if (cachedToken) {
+                  sbAccessToken = cachedToken;
+                } else {
+                  sbVerificationError = sbError;
+                }
+              }
+            }
+
+            if (sbAccessToken) {
               // Immediately persist the verified Supabase access token so the session isn't lost if exchange times out
               try {
                 localStorage.setItem("quantos_supabase_access_token", sbAccessToken);
@@ -534,8 +558,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               let res: Response | null = null;
               let parseRes: { ok: boolean; data: any } = { ok: false, data: null };
 
-              // Retry once after a 2-second delay if Render was cold and returning a 504
-              for (let attempt = 1; attempt <= 2; attempt++) {
+              // Retry up to 4 attempts with exponential delay to outlast backend cold-starts (Render free-tier)
+              for (let attempt = 1; attempt <= 4; attempt++) {
                 try {
                   res = await fetch("/api/auth/supabase/verify", {
                     method: "POST",
@@ -558,8 +582,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 } catch (fetchErr) {
                   console.warn(`[SUPABASE_VERIFY] Attempt ${attempt} failed:`, fetchErr);
                 }
-                if (attempt < 2) {
-                  await new Promise((r) => setTimeout(r, 2000));
+                if (attempt < 4) {
+                  await new Promise((r) => setTimeout(r, 2000 * attempt));
                 }
               }
 
@@ -594,22 +618,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               }
 
               // Upstream backend verification error
-              const backendError = data?.message || data?.error?.message || "Failed to establish QUANT.OS trading session.";
+              const backendError = data?.message || data?.error?.message || "Trading engine is initializing. Please tap Verify again to enter the terminal.";
+              const isTransientStatus = res?.status === 504 || res?.status === 503;
               return {
                 success: false,
                 error: backendError,
                 message: backendError,
+                statusCode: res ? res.status : 504,
+                errorCode: isTransientStatus ? "GATEWAY_TIMEOUT" : (data?.error?.code || "BACKEND_ERROR"),
               };
-            } else if (sbError) {
-              console.warn(`[SUPABASE_OTP_ERROR] Supabase verification returned status=${(sbError as any)?.status || 403}: ${sbError.message}`);
-              const isExpired = (sbError as any)?.code === "otp_expired" || sbError.message?.toLowerCase().includes("expired");
+            } else if (sbVerificationError) {
+              console.warn(`[SUPABASE_OTP_ERROR] Supabase verification returned status=${(sbVerificationError as any)?.status || 403}: ${sbVerificationError.message}`);
+              const isExpired = (sbVerificationError as any)?.code === "otp_expired" || sbVerificationError.message?.toLowerCase().includes("expired");
               const userFriendlyMsg = isExpired
                 ? "Verification code has expired or is invalid. Please request a new code."
-                : (sbError.message || "Invalid verification code.");
+                : (sbVerificationError.message || "Invalid verification code.");
               return {
                 success: false,
                 error: userFriendlyMsg,
                 message: userFriendlyMsg,
+                statusCode: (sbVerificationError as any)?.status || 400,
+                errorCode: (sbVerificationError as any)?.code || "INVALID_OTP",
               };
             }
           }

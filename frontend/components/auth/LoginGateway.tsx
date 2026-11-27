@@ -368,7 +368,10 @@ export function LoginGateway() {
           res.statusCode === 503 ||
           res.statusCode === 502 ||
           res.errorCode === "GATEWAY_TIMEOUT" ||
-          res.errorCode === "NETWORK_ERROR";
+          res.errorCode === "NETWORK_ERROR" ||
+          res.error?.toLowerCase().includes("timed out") ||
+          res.error?.toLowerCase().includes("initializing") ||
+          res.error?.toLowerCase().includes("reconnecting");
 
         if (!isTransient) {
           setOtpDigits(["", "", "", "", "", ""]);

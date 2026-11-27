@@ -112,12 +112,13 @@ def get_readiness():
     # 2. Market Data Gateway Probe
     gw_status = "DEGRADED"
     try:
-        gw_port = int(os.environ.get("MARKET_GATEWAY_PORT", "5051"))
+        from src.gateway_config import global_gateway_config
+        gw_health_url = f"{global_gateway_config.HTTP_BASE_URL}/health/live"
         req = urllib.request.Request(
-            f"http://127.0.0.1:{gw_port}/health/live",
+            gw_health_url,
             headers={"Accept": "application/json"}
         )
-        with urllib.request.urlopen(req, timeout=1.0) as resp:
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
             if resp.status == 200:
                 gw_status = "HEALTHY"
     except Exception:
@@ -409,15 +410,19 @@ def get_system_comprehensive_health():
 
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # 1. Gateway Probe via strict IPv4 URL
-    import socket, http.client
+    # 1. Gateway Probe via resolved HTTP/socket URL (supports Render remote gateway + local loopback)
     gateway_status = "OFFLINE"
     gw_latency_ms = 0.0
     try:
         t0 = time.time()
-        with socket.create_connection(("127.0.0.1", global_gateway_config.GATEWAY_PORT), timeout=0.8):
-            gateway_status = "LIVE"
-            gw_latency_ms = round((time.time() - t0) * 1000, 1)
+        gw_req = urllib.request.Request(
+            f"{global_gateway_config.HTTP_BASE_URL}/health/live",
+            headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(gw_req, timeout=1.5) as gw_resp:
+            if gw_resp.status in (200, 204):
+                gateway_status = "LIVE"
+                gw_latency_ms = round((time.time() - t0) * 1000, 1)
     except Exception:
         gateway_status = "OFFLINE"
 

@@ -216,28 +216,35 @@ def test_otp_send_and_verify_lifecycle():
 
 def test_paper_positions_and_orders_queries():
     """TASK 4 & 6: Test PAPER positions and orders queries execute with composite indexes."""
-    # Insert test position
+    # Insert temporary test position
     pos_id = f"pos_test_{uuid.uuid4().hex[:8]}"
-    safe_execute(
-        """
-        INSERT INTO positions (id, bot_id, symbol, direction, quantity, average_entry_price, status, updated_at)
-        VALUES (?, 'bot-1', 'BTC/USDT', 'LONG', 0.5, 65000.0, 'OPEN', CURRENT_TIMESTAMP)
-        ON CONFLICT(id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
-        """,
-        (pos_id,)
-    )
+    try:
+        safe_execute(
+            """
+            INSERT INTO positions (id, bot_id, symbol, direction, quantity, average_entry_price, status, updated_at)
+            VALUES (?, 'bot-1', 'BTC/USDT', 'LONG', 0.5, 65000.0, 'OPEN', CURRENT_TIMESTAMP)
+            ON CONFLICT(id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
+            """,
+            (pos_id,)
+        )
 
-    # Query matching endpoint pattern
-    positions = safe_query(
-        "SELECT * FROM positions WHERE status = 'OPEN' AND quantity > 0 ORDER BY updated_at DESC LIMIT 50"
-    )
-    assert any(p["id"] == pos_id for p in positions)
+        # Query matching endpoint pattern
+        positions = safe_query(
+            "SELECT * FROM positions WHERE status = 'OPEN' AND quantity > 0 ORDER BY updated_at DESC LIMIT 50"
+        )
+        assert any(p["id"] == pos_id for p in positions)
 
-    # Query matching orders pattern
-    orders = safe_query(
-        "SELECT * FROM trades_log WHERE execution_mode = 'PAPER' ORDER BY id DESC LIMIT 50"
-    )
-    assert isinstance(orders, list)
+        # Query matching orders pattern
+        orders = safe_query(
+            "SELECT * FROM trades_log WHERE execution_mode = 'PAPER' ORDER BY id DESC LIMIT 50"
+        )
+        assert isinstance(orders, list)
+    finally:
+        # Clean up synthetic test position so financial audit tests stay isolated
+        try:
+            safe_execute("DELETE FROM positions WHERE id = ?", (pos_id,))
+        except Exception:
+            pass
 
 
 def test_database_timeout_and_error_handling():

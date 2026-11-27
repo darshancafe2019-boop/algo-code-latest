@@ -672,9 +672,17 @@ class StrategyInstrumentResolver:
                 pass
 
         try:
+            from src.market_data import global_market_cache
             cached = global_market_cache.get(underlying)
-            if cached and cached.ltp:
-                return float(cached.ltp), int(cached.age_ms if hasattr(cached, "age_ms") else 50)
+            if cached:
+                if isinstance(cached, dict):
+                    ltp_val = cached.get("ltp") or cached.get("price") or cached.get("last_price")
+                    age_val = cached.get("age_ms", 50)
+                else:
+                    ltp_val = getattr(cached, "ltp", None) or getattr(cached, "price", None)
+                    age_val = getattr(cached, "age_ms", 50)
+                if ltp_val and float(ltp_val) > 0:
+                    return float(ltp_val), int(age_val)
         except Exception:
             pass
 

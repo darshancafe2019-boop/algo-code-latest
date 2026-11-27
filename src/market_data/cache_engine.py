@@ -13,7 +13,7 @@ import time
 import json
 import logging
 import threading
-from typing import Dict, Any, List, Optional, Callable
+from typing import Dict, Any, List, Tuple, Optional, Callable
 
 logger = logging.getLogger("MarketDataCache")
 

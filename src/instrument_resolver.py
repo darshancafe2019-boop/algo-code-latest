@@ -871,14 +871,17 @@ def resolve_contract_rollover(
 
 def resolve_signal_and_execution_instruments(
     bot_symbol_or_inst: Union[str, CanonicalInstrument, InstrumentRef],
-    strategy_id: Optional[str] = None
+    strategy_id: Optional[str] = None,
+    market_date: Optional[date] = None
 ) -> Tuple[CanonicalInstrument, CanonicalInstrument]:
     """
     Enforces strict architectural separation:
     - Signal Instrument: The underlying asset (BTC/USDT, NIFTY Index) used to calculate indicators (EMA, RSI, VP).
     - Execution Instrument: The exact tradable contract (Option contract, Futures contract) used for quotes, orders & PnL.
     """
-    exec_res = global_instrument_resolver.resolve(bot_symbol_or_inst if isinstance(bot_symbol_or_inst, str) else bot_symbol_or_inst.canonical_symbol)
+    query_str = bot_symbol_or_inst if isinstance(bot_symbol_or_inst, str) else bot_symbol_or_inst.canonical_symbol
+    ref_date = market_date or OptionContractNormalizer.parse_expiry_date(query_str)
+    exec_res = global_instrument_resolver.resolve(query_str, market_date=ref_date)
     exec_inst = exec_res.instrument if exec_res.is_valid else None
 
     if not exec_inst:

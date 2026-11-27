@@ -886,7 +886,7 @@ class BotDeploymentEngine:
                 "IRON_CONDOR", "BULL_CALL_SPREAD", "BEAR_PUT_SPREAD",
                 "STRADDLE", "STRANGLE", "CUSTOM_RULES", "DELTA_NEUTRAL",
                 "GAMMA_SCALP", "VEGA_TRADE", "THETA_DECAY", "DIRECTIONAL_SWING",
-                "NIFTY_MOMENTUM", "BTC_TREND", "CRYPTO_BREAKOUT",
+                "NIFTY_MOMENTUM", "BTC_TREND", "CRYPTO_BREAKOUT", "TREND_STRATEGY",
             }
             strategy_id_upper = (bot.strategy_id or "").upper()
             if not bot.rules and strategy_id_upper not in NAMED_STRATEGIES:

@@ -200,21 +200,29 @@ export function getGatewayHttpUrl(): string {
  * 2. NEXT_PUBLIC_MARKET_GATEWAY_WS
  * 3. NEXT_PUBLIC_MARKET_GATEWAY_WS_URL
  * 4. NEXT_PUBLIC_MARKET_WS_URL
- * 5. Server-side only: MARKET_DATA_GATEWAY_WS_URL / MARKET_GATEWAY_WS_URL
- * 6. Derived from MARKET_GATEWAY_URL (translating http:// -> ws:// and https:// -> wss://)
- * 7. In development only: fallback to "ws://127.0.0.1:5051/ws"
- */
-/**
- * Resolves the Market Data Gateway WebSocket URL for browser and server transport.
- * - In production: Strictly resolves from NEXT_PUBLIC_GATEWAY_WS_URL.
- *   If unset, returns empty string to trigger an explicit "GATEWAY_NOT_CONFIGURED" state.
- * - In development: Defaults to "ws://127.0.0.1:5051/ws".
+ * 5. Server-side only: MARKET_DATA_GATEWAY_WS_URL / MARKET_GATEWAY_WS_URL or derived from getGatewayHttpUrl()
+ * 6. In development only: fallback to "ws://127.0.0.1:5051/ws"
+ *    If unset in production, returns empty string to use SSE / REST Snapshot fallback.
  */
 export function getGatewayWsUrl(): string {
-  const explicitWs = (
+  const publicWs = (
     process.env.NEXT_PUBLIC_GATEWAY_WS_URL ||
+    process.env.NEXT_PUBLIC_MARKET_GATEWAY_WS ||
+    process.env.NEXT_PUBLIC_MARKET_GATEWAY_WS_URL ||
+    process.env.NEXT_PUBLIC_MARKET_WS_URL ||
     ""
   ).trim();
+
+  const serverOnlyWs =
+    typeof window === "undefined"
+      ? (
+          process.env.MARKET_DATA_GATEWAY_WS_URL ||
+          process.env.MARKET_GATEWAY_WS_URL ||
+          ""
+        ).trim() || getGatewayHttpUrl()
+      : "";
+
+  const explicitWs = publicWs || (serverOnlyWs ? `${serverOnlyWs.replace(/\/+$/, "")}/ws` : "");
 
   if (explicitWs) {
     if (isProduction() && isLoopbackUrl(explicitWs)) {

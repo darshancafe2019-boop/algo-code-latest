@@ -431,6 +431,11 @@ if sock is not None:
 @app.before_request
 def enforce_server_side_security():
     """Authoritative server-side authentication, RBAC, CSRF, and password-change gate."""
+    if not os.environ.get("PYTEST_CURRENT_TEST") and _runtime_threads_pid != os.getpid():
+        try:
+            _ensure_runtime_threads_started()
+        except Exception:
+            pass
     g.request_id = request.headers.get("X-Request-Id") or request.headers.get("X-Correlation-Id") or f"req_{secrets.token_hex(6)}"
     g.start_time = time.perf_counter()
 
@@ -904,9 +909,48 @@ def background_price_loop():
             logger.debug("Fleet evaluation loop notice: %s", e)
         time.sleep(5.0)
 
+def background_server_heartbeat_loop():
+    """Background daemon thread updating server session heartbeat in DB."""
+    while True:
+        try:
+            db.update_server_heartbeat()
+        except Exception:
+            pass
+        time.sleep(5.0)
+
+
+_runtime_threads_pid: Optional[int] = None
+_runtime_threads_lock = threading.Lock()
+
+
+def _reset_runtime_threads_after_fork() -> None:
+    global _runtime_threads_pid, _runtime_threads_lock
+    _runtime_threads_pid = None
+    _runtime_threads_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_runtime_threads_after_fork)
+
+
+def _ensure_runtime_threads_started() -> None:
+    """Starts daemon runtime threads inside the active worker process (survives Gunicorn fork)."""
+    global _runtime_threads_pid
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    current_pid = os.getpid()
+    if _runtime_threads_pid == current_pid:
+        return
+    with _runtime_threads_lock:
+        if _runtime_threads_pid == current_pid:
+            return
+        threading.Thread(target=background_price_loop, daemon=True, name="FleetEvaluationEngine").start()
+        threading.Thread(target=background_server_heartbeat_loop, daemon=True, name="ServerHeartbeat").start()
+        _runtime_threads_pid = current_pid
+
+
 if not os.environ.get("PYTEST_CURRENT_TEST"):
-    bg_thread = threading.Thread(target=background_price_loop, daemon=True, name="FleetEvaluationEngine")
-    bg_thread.start()
+    _ensure_runtime_threads_started()
 
 # Server Startup Reconciliation & Audit
 welcome_summary_data = db.reconcile_stale_bot_statuses()
@@ -934,19 +978,6 @@ if not os.environ.get("PYTEST_CURRENT_TEST"):
     threading.Thread(target=_async_startup_maintenance, daemon=True, name="StartupDBAudit").start()
 else:
     db.seed_default_bots_if_empty()
-
-def background_server_heartbeat_loop():
-    """Background daemon thread updating server session heartbeat in DB."""
-    while True:
-        try:
-            db.update_server_heartbeat()
-        except Exception:
-            pass
-        time.sleep(5.0)
-
-if not os.environ.get("PYTEST_CURRENT_TEST"):
-    heartbeat_thread = threading.Thread(target=background_server_heartbeat_loop, daemon=True)
-    heartbeat_thread.start()
 
 
 # ============================================================================

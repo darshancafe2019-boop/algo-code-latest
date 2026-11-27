@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import json
 import uuid
@@ -19,7 +20,22 @@ _audit_db_initialized = False
 _audit_db_lock = threading.Lock()
 _audit_queue: queue.Queue = queue.Queue(maxsize=50000)
 _audit_worker_started = False
+_audit_worker_pid: Optional[int] = None
 _audit_worker_lock = threading.Lock()
+
+
+def _reset_audit_worker_after_fork() -> None:
+    """POSIX after-fork hook: ensures forked workers do not inherit dead audit thread state."""
+    global _audit_worker_started, _audit_worker_pid, _audit_worker_lock, _audit_db_lock, _audit_queue
+    _audit_worker_started = False
+    _audit_worker_pid = None
+    _audit_worker_lock = threading.Lock()
+    _audit_db_lock = threading.Lock()
+    _audit_queue = queue.Queue(maxsize=50000)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_audit_worker_after_fork)
 
 
 def _audit_writer_worker():
@@ -107,19 +123,23 @@ def _audit_writer_worker():
 
 
 def ensure_audit_worker_started():
-    """Ensure the background audit writer thread is initialized and running."""
-    global _audit_worker_started
+    """Ensure the background audit writer thread is initialized and running in the current PID."""
+    global _audit_worker_started, _audit_worker_pid
+    current_pid = os.getpid()
+    if _audit_worker_started and _audit_worker_pid == current_pid:
+        return
     with _audit_worker_lock:
-        if not _audit_worker_started:
+        if not _audit_worker_started or _audit_worker_pid != current_pid:
             init_audit_db()
             t = threading.Thread(target=_audit_writer_worker, name="AuditBatchWriter", daemon=True)
             t.start()
             _audit_worker_started = True
+            _audit_worker_pid = current_pid
 
 
 def flush_audit_events():
-    """Flushes all queued audit events to disk."""
-    if _audit_worker_started:
+    """Flushes all queued audit events to disk if the worker belongs to this process."""
+    if _audit_worker_started and _audit_worker_pid == os.getpid():
         _audit_queue.join()
 
 

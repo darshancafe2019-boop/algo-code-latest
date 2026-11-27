@@ -259,6 +259,102 @@ def test_database_timeout_and_error_handling():
     assert failed
 
 
+def test_pg_pool_fork_reset_and_timeout_recycling(monkeypatch):
+    """Verify pre-fork pool discard, checkout timeout capping, dead-worker detection, and stalled pool recycle."""
+    class PoolTimeout(Exception):
+        pass
+
+    class DummyWorker:
+        def __init__(self, alive: bool):
+            self._alive = alive
+        def is_alive(self):
+            return self._alive
+
+    class DummyPool:
+        def __init__(self, alive=True, avail=0, usage_ms=11177):
+            self.closed = False
+            self.close_calls = 0
+            self._workers = [DummyWorker(alive)]
+            self._avail = avail
+            self._usage_ms = usage_ms
+        def get_stats(self):
+            return {"pool_available": self._avail, "usage_ms": self._usage_ms}
+        def close(self, timeout=2.0):
+            self.close_calls += 1
+            self.closed = True
+
+    # 1. Timeout is capped at 3.0s even if env var is set to 8.0s
+    monkeypatch.setenv("PG_POOL_CHECKOUT_TIMEOUT", "8.0")
+    assert db._get_pg_checkout_timeout() == 3.0
+    monkeypatch.delenv("PG_POOL_CHECKOUT_TIMEOUT", raising=False)
+    assert db._get_pg_checkout_timeout() == 2.5
+
+    # 2. Dead workers detection
+    assert db._is_pg_pool_workers_alive(DummyPool(alive=True)) is True
+    assert db._is_pg_pool_workers_alive(DummyPool(alive=False)) is False
+
+    orig_pool = db._pg_pool
+    orig_pid = db._pg_pool_pid
+    orig_timeouts = db._pg_pool_consecutive_timeouts
+    orig_last_usage = db._pg_pool_last_usage_ms
+    orig_last_recycle = db._pg_pool_last_recycle_at
+    try:
+        # 3. Simulated child fork discards inherited pool WITHOUT closing parent pool
+        parent_pool = DummyPool(alive=True, avail=0, usage_ms=500)
+        db._pg_pool = parent_pool
+        db._pg_pool_pid = os.getpid() + 99999
+        db._pg_pool_consecutive_timeouts = 0
+        assert db._is_pg_pool_timeout(PoolTimeout("timeout")) is True
+        assert db._pg_pool is None
+        assert db._pg_pool_pid is None
+        assert parent_pool.close_calls == 0
+
+        # 4. Direct fallback success (reset_pool_timeouts=False) must NOT zero timeout counter,
+        # allowing stalled pool recycle to fire when pool_available == 0.
+        stalled_pool = DummyPool(alive=True, avail=0, usage_ms=11177)
+        db._pg_pool = stalled_pool
+        db._pg_pool_pid = os.getpid()
+        db._pg_pool_consecutive_timeouts = 0
+        db._pg_pool_last_usage_ms = -1
+        db._pg_pool_last_recycle_at = time.monotonic() - 20.0
+
+        assert db._is_pg_pool_timeout(PoolTimeout("timeout 1")) is True
+        db._record_pg_success(reset_pool_timeouts=False)
+        assert db._pg_pool_consecutive_timeouts == 1
+        assert db._pg_pool is stalled_pool
+
+        assert db._is_pg_pool_timeout(PoolTimeout("timeout 2")) is True
+        assert db._pg_pool is None
+        assert stalled_pool.close_calls == 1
+    finally:
+        db._pg_pool = orig_pool
+        db._pg_pool_pid = orig_pid
+        db._pg_pool_consecutive_timeouts = orig_timeouts
+        db._pg_pool_last_usage_ms = orig_last_usage
+        db._pg_pool_last_recycle_at = orig_last_recycle
+
+
+def test_borrowed_pg_adapter_gc_does_not_close_pooled_connection():
+    """Verify borrowed PostgresConnectionAdapter (owns_conn=False) never closes live pooled sockets on GC."""
+    import gc
+
+    class DummyRawPgConn:
+        def __init__(self):
+            self.closed = False
+            self.close_calls = 0
+        def close(self):
+            self.closed = True
+            self.close_calls += 1
+
+    raw = DummyRawPgConn()
+    adapter = db.PostgresConnectionAdapter(raw, owns_conn=False)
+    adapter.detach()
+    adapter.close()
+    del adapter
+    gc.collect()
+    assert raw.closed is False and raw.close_calls == 0
+
+
 if __name__ == "__main__":
     print("[*] Running Supabase Migration & Pool Stability Tests...")
     test_supabase_url_normalization_and_ssl()

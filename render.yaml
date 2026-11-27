@@ -68,7 +68,7 @@ services:
       - key: SUPABASE_JWT_AUDIENCE
         value: authenticated
       - key: PG_POOL_CHECKOUT_TIMEOUT
-        value: "8.0"
+        value: "2.5"
       - key: PG_POOL_MIN
         value: "2"
       - key: PG_POOL_MAX

@@ -200,8 +200,13 @@ class CursorAdapter:
 
 class PostgresConnectionAdapter:
     """Wraps a psycopg Connection to translate SQLite SQL dialects and return CursorAdapters."""
-    def __init__(self, pg_conn):
+    def __init__(self, pg_conn, owns_conn: bool = True):
         self._pg_conn = pg_conn
+        self._owns_conn = owns_conn
+
+    def detach(self):
+        """Releases reference without closing the underlying connection (for borrowed pooled connections)."""
+        self._pg_conn = None
 
     @property
     def row_factory(self):
@@ -251,10 +256,13 @@ class PostgresConnectionAdapter:
                 raise
 
     def close(self):
-        try:
-            self._pg_conn.close()
-        except Exception:
-            pass
+        pg_conn = getattr(self, "_pg_conn", None)
+        self._pg_conn = None
+        if getattr(self, "_owns_conn", True) and pg_conn is not None:
+            try:
+                pg_conn.close()
+            except Exception:
+                pass
 
     def __del__(self):
         self.close()
@@ -336,23 +344,61 @@ def with_db_retry(max_retries: int = 5, base_delay: float = 0.05, max_delay: flo
 
 
 _pg_pool = None
+_pg_pool_pid: Optional[int] = None
 _pg_pool_lock = threading.Lock()
 _pg_circuit_broken_until = 0.0
 _pg_consecutive_failures = 0
 _pg_pool_consecutive_timeouts = 0
 _pg_pool_last_usage_ms = -1
-_pg_pool_last_recycle_at = 0.0
+_pg_pool_last_recycle_at = -60.0
 _pg_pool_atexit_registered = False
+_pg_fork_handler_registered = False
+
+
+def _get_pg_checkout_timeout() -> float:
+    """Caps pool checkout timeout at 3.0s so Vercel/Render requests never cascade into 504s."""
+    try:
+        raw = float(os.getenv("PG_POOL_CHECKOUT_TIMEOUT", "2.5"))
+    except (TypeError, ValueError):
+        raw = 2.5
+    return max(0.5, min(raw, 3.0))
+
+
+def _is_pg_pool_workers_alive(pool) -> bool:
+    """Detects whether psycopg_pool background worker threads exist and are alive."""
+    if pool is None or getattr(pool, "closed", False):
+        return False
+    workers = getattr(pool, "_workers", None)
+    if workers is not None:
+        return len(workers) > 0 and all(getattr(w, "is_alive", lambda: False)() for w in workers)
+    return True
+
+
+def _on_fork_reset_pg_state() -> None:
+    """POSIX after-fork hook: discards inherited parent pool without touching parent sockets/locks."""
+    global _pg_pool, _pg_pool_pid, _pg_pool_lock, _pg_circuit_broken_until
+    global _pg_consecutive_failures, _pg_pool_consecutive_timeouts
+    global _pg_pool_last_usage_ms, _pg_pool_last_recycle_at, _direct_pg_semaphore
+    _pg_pool = None
+    _pg_pool_pid = None
+    _pg_pool_lock = threading.Lock()
+    _pg_circuit_broken_until = 0.0
+    _pg_consecutive_failures = 0
+    _pg_pool_consecutive_timeouts = 0
+    _pg_pool_last_usage_ms = -1
+    _pg_pool_last_recycle_at = -60.0
+    _direct_pg_semaphore = threading.Semaphore(4)
 
 
 def _close_pg_pool_on_exit() -> None:
     """Cleanly closes the PostgreSQL connection pool on process exit to prevent shutdown warnings."""
-    global _pg_pool
+    global _pg_pool, _pg_pool_pid
     pool_to_close = None
     with _pg_pool_lock:
-        if _pg_pool is not None:
+        if _pg_pool is not None and _pg_pool_pid == os.getpid():
             pool_to_close = _pg_pool
-            _pg_pool = None
+        _pg_pool = None
+        _pg_pool_pid = None
     if pool_to_close is not None:
         try:
             pool_to_close.close(timeout=2.0)
@@ -361,41 +407,52 @@ def _close_pg_pool_on_exit() -> None:
 
 
 def _is_pg_pool_timeout(exc: Exception) -> bool:
-    """Detects PoolTimeout and triggers safe self-healing pool recycle if pool is genuinely wedged."""
-    global _pg_pool, _pg_pool_consecutive_timeouts, _pg_pool_last_usage_ms, _pg_pool_last_recycle_at
+    """Detects PoolTimeout and triggers safe self-healing pool recycle if pool is wedged or workers died."""
+    global _pg_pool, _pg_pool_pid, _pg_pool_consecutive_timeouts, _pg_pool_last_usage_ms, _pg_pool_last_recycle_at
     is_timeout = type(exc).__name__ == "PoolTimeout"
     if not is_timeout:
         return False
 
     old_pool = None
+    close_old = False
     with _pg_pool_lock:
         _pg_pool_consecutive_timeouts += 1
         if _pg_pool is not None:
+            current_pid = os.getpid()
+            if _pg_pool_pid != current_pid:
+                _pg_pool = None
+                _pg_pool_pid = None
+                _pg_pool_consecutive_timeouts = 0
+                logger.warning("PG_POOL_FORK_RESET: Discarded pre-fork PostgreSQL pool in child PID=%d.", current_pid)
+                return True
             try:
+                workers_dead = not _is_pg_pool_workers_alive(_pg_pool)
                 stats = _pg_pool.get_stats() if hasattr(_pg_pool, "get_stats") else {}
                 avail = stats.get("pool_available", 1)
                 usage_ms = stats.get("usage_ms", -1)
                 now = time.monotonic()
                 usage_stalled = (_pg_pool_last_usage_ms >= 0 and usage_ms == _pg_pool_last_usage_ms)
                 _pg_pool_last_usage_ms = usage_ms
-                if (
+                if workers_dead or (
                     avail == 0
-                    and _pg_pool_consecutive_timeouts >= 5
-                    and usage_stalled
-                    and (now - _pg_pool_last_recycle_at) >= 60.0
+                    and _pg_pool_consecutive_timeouts >= 2
+                    and (usage_stalled or _pg_pool_consecutive_timeouts >= 3)
+                    and (now - _pg_pool_last_recycle_at) >= 15.0
                 ):
                     old_pool = _pg_pool
+                    close_old = True
                     _pg_pool = None
+                    _pg_pool_pid = None
                     _pg_pool_consecutive_timeouts = 0
                     _pg_pool_last_recycle_at = now
                     logger.warning(
-                        "PG_POOL_WEDGED_RECYCLE: Recycling stalled PostgreSQL pool (usage_ms=%s, available=0).",
-                        usage_ms,
+                        "PG_POOL_WEDGED_RECYCLE: Recycling PostgreSQL pool (workers_dead=%s, usage_ms=%s, available=%s).",
+                        workers_dead, usage_ms, avail,
                     )
             except Exception:
                 pass
 
-    if old_pool is not None:
+    if old_pool is not None and close_old:
         try:
             old_pool.close(timeout=2.0)
         except Exception:
@@ -438,11 +495,12 @@ def _trip_pg_circuit_breaker(duration_sec: float = 60.0, reason: str = ""):
         logger.warning("PG_CIRCUIT_BREAKER_TRIPPED: Bypassing PostgreSQL for %0.0fs (Reason: %s)", duration_sec, reason)
 
 
-def _record_pg_success():
-    """Resets PostgreSQL failure counter on successful operation."""
+def _record_pg_success(reset_pool_timeouts: bool = True):
+    """Resets PostgreSQL failure counter; only pooled checkouts clear consecutive pool timeouts."""
     global _pg_consecutive_failures, _pg_pool_consecutive_timeouts
     _pg_consecutive_failures = 0
-    _pg_pool_consecutive_timeouts = 0
+    if reset_pool_timeouts:
+        _pg_pool_consecutive_timeouts = 0
 
 
 _direct_pg_semaphore = threading.Semaphore(4)
@@ -601,12 +659,32 @@ def _get_pg_clean_url() -> Optional[str]:
 
 
 def get_db_pool():
-    """Returns the single central PostgreSQL ConnectionPool or None if disabled/circuit-broken."""
-    global _pg_pool, _pg_circuit_broken_until, _pg_pool_atexit_registered
+    """Returns the single central PostgreSQL ConnectionPool for the current PID, recreating if forked or stalled."""
+    global _pg_pool, _pg_pool_pid, _pg_circuit_broken_until, _pg_pool_atexit_registered, _pg_fork_handler_registered
     if os.getenv("FORCE_SQLITE", "false").lower() == "true" or not getattr(config, "IS_POSTGRES", False):
         return None
     if not getattr(config, "IS_PRODUCTION", False) and time.time() < _pg_circuit_broken_until:
         return None
+
+    current_pid = os.getpid()
+    if _pg_pool is not None and (_pg_pool_pid != current_pid or not _is_pg_pool_workers_alive(_pg_pool)):
+        stale_pool_to_close = None
+        with _pg_pool_lock:
+            if _pg_pool is not None:
+                if _pg_pool_pid != current_pid:
+                    logger.warning("PG_POOL_FORK_DETECTED: Discarding pre-fork pool from PID=%s in PID=%d.", _pg_pool_pid, current_pid)
+                    _pg_pool = None
+                    _pg_pool_pid = None
+                elif not _is_pg_pool_workers_alive(_pg_pool):
+                    logger.warning("PG_POOL_DEAD_WORKERS: Recreating PostgreSQL pool with dead worker threads in PID=%d.", current_pid)
+                    stale_pool_to_close = _pg_pool
+                    _pg_pool = None
+                    _pg_pool_pid = None
+        if stale_pool_to_close is not None:
+            try:
+                stale_pool_to_close.close(timeout=2.0)
+            except Exception:
+                pass
 
     clean_conninfo = _get_pg_clean_url()
     if _pg_pool is None and getattr(config, "IS_POSTGRES", False) and clean_conninfo:
@@ -616,7 +694,7 @@ def get_db_pool():
                     from psycopg_pool import ConnectionPool
                     min_conns = int(os.getenv("PG_POOL_MIN", "2"))
                     max_conns = int(os.getenv("PG_POOL_MAX", "10"))
-                    pool_timeout = float(os.getenv("PG_POOL_CHECKOUT_TIMEOUT", "2.5"))
+                    pool_timeout = _get_pg_checkout_timeout()
                     _pg_pool = ConnectionPool(
                         conninfo=clean_conninfo,
                         min_size=min_conns,
@@ -636,14 +714,19 @@ def get_db_pool():
                             "keepalives_count": 3,
                         }
                     )
+                    _pg_pool_pid = current_pid
                     if not _pg_pool_atexit_registered:
                         atexit.register(_close_pg_pool_on_exit)
                         _pg_pool_atexit_registered = True
-                    logger.info("Initialized cloud-hardened PostgreSQL ConnectionPool (min=%d, max=%d, check=fast, idle=45s)", min_conns, max_conns)
+                    if not _pg_fork_handler_registered and hasattr(os, "register_at_fork"):
+                        os.register_at_fork(after_in_child=_on_fork_reset_pg_state)
+                        _pg_fork_handler_registered = True
+                    logger.info("Initialized cloud-hardened PostgreSQL ConnectionPool (pid=%d, min=%d, max=%d, timeout=%.1fs)", current_pid, min_conns, max_conns, pool_timeout)
                 except Exception as e:
                     logger.exception("Failed to initialize PostgreSQL ConnectionPool: %s", e)
                     _trip_pg_circuit_breaker(60.0, str(e))
                     _pg_pool = None
+                    _pg_pool_pid = None
     return _pg_pool
 
 
@@ -689,9 +772,15 @@ def get_pg_connection():
     """Legacy compatibility: returns a wrapped PostgreSQL connection from the pool."""
     pool = get_db_pool()
     if pool is not None:
-        return PooledPostgresConnectionAdapter(pool.getconn(timeout=5.0), pool)
+        try:
+            conn = pool.getconn(timeout=_get_pg_checkout_timeout())
+            _record_pg_success(reset_pool_timeouts=True)
+            return PooledPostgresConnectionAdapter(conn, pool)
+        except Exception as pool_err:
+            _is_pg_pool_timeout(pool_err)
+            logger.warning("Pool checkout failed in get_pg_connection (%s). Falling back to direct connection...", pool_err)
     if getattr(config, "IS_POSTGRES", False) and _get_pg_clean_url():
-        return PostgresConnectionAdapter(_acquire_direct_pg_connection(timeout=5.0))
+        return PostgresConnectionAdapter(_acquire_direct_pg_connection(timeout=4.0))
     raise RuntimeError("PostgreSQL disabled/unavailable")
 
 
@@ -902,9 +991,11 @@ def get_connection():
         pool = get_db_pool()
         if pool is not None:
             try:
-                pg_conn = pool.getconn(timeout=1.5)
+                pg_conn = pool.getconn(timeout=min(1.5, _get_pg_checkout_timeout()))
+                _record_pg_success(reset_pool_timeouts=True)
                 return PooledPostgresConnectionAdapter(pg_conn, pool)
             except Exception as pool_err:
+                _is_pg_pool_timeout(pool_err)
                 logger.warning("Pool checkout failed in get_connection: %s, falling back to direct", pool_err)
         clean_url = _get_pg_clean_url()
         if clean_url:
@@ -982,17 +1073,19 @@ def get_authoritative_connection():
         pool_failed = False
         last_pool_exc = None
         if pool is not None:
-            checkout_timeout = float(os.getenv("PG_POOL_CHECKOUT_TIMEOUT", "8.0"))
+            checkout_timeout = _get_pg_checkout_timeout()
             pool_conn = None
             try:
                 pool_conn = pool.getconn(timeout=checkout_timeout)
+                _record_pg_success(reset_pool_timeouts=True)
             except Exception as pool_err:
                 pool_failed = True
                 last_pool_exc = pool_err
+                _is_pg_pool_timeout(pool_err)
                 logger.warning("Pool checkout failed in get_authoritative_connection (%s). Falling back to direct connection...", pool_err)
 
             if pool_conn is not None:
-                adapter = PostgresConnectionAdapter(pool_conn)
+                adapter = PostgresConnectionAdapter(pool_conn, owns_conn=False)
                 try:
                     with pool_conn.transaction():
                         yield adapter
@@ -1006,6 +1099,7 @@ def get_authoritative_connection():
                             pass
                     raise
                 finally:
+                    adapter.detach()
                     try:
                         pool.putconn(pool_conn)
                     except Exception:
@@ -1014,14 +1108,16 @@ def get_authoritative_connection():
         clean_url = _get_pg_clean_url()
         if clean_url and (pool is None or pool_failed or getattr(config, "IS_PRODUCTION", False) or time.time() >= _pg_circuit_broken_until):
             direct_conn = _acquire_direct_pg_connection(timeout=3.0)
+            adapter = PostgresConnectionAdapter(direct_conn, owns_conn=False)
             try:
-                adapter = PostgresConnectionAdapter(direct_conn)
                 with direct_conn.transaction():
                     yield adapter
+                _record_pg_success(reset_pool_timeouts=False)
                 return
             except Exception:
                 raise
             finally:
+                adapter.detach()
                 try:
                     direct_conn.close()
                 except Exception:
@@ -1058,7 +1154,7 @@ def safe_execute(sql: str, params: tuple = ()) -> bool:
         if pool is not None:
             pg_sql = translate_sqlite_sql_to_postgres(sql)
             is_ddl = sql.strip().upper().startswith(("CREATE ", "ALTER ", "DROP ", "VACUUM"))
-            checkout_timeout = float(os.getenv("PG_POOL_CHECKOUT_TIMEOUT", "8.0"))
+            checkout_timeout = _get_pg_checkout_timeout()
             for attempt in range(2):
                 try:
                     with pool.connection(timeout=checkout_timeout) as conn:
@@ -1122,7 +1218,7 @@ def safe_execute(sql: str, params: tuple = ()) -> bool:
                         with direct_conn.transaction():
                             with direct_conn.cursor() as cur:
                                 getattr(cur, "execute")(pg_sql, params)
-                    _record_pg_success()
+                    _record_pg_success(reset_pool_timeouts=False)
                     return True
                 except Exception as direct_err:
                     logger.error("Direct connection fallback for execute failed: %s", direct_err)
@@ -1137,7 +1233,7 @@ def safe_execute(sql: str, params: tuple = ()) -> bool:
                     with conn.transaction():
                         with conn.cursor() as cur:
                             getattr(cur, "execute")(pg_sql, params)
-                _record_pg_success()
+                _record_pg_success(reset_pool_timeouts=False)
                 return True
             except Exception as e:
                 _trip_pg_circuit_breaker(60.0, str(e))
@@ -1188,7 +1284,7 @@ def safe_query(sql: str, params: tuple = ()) -> list:
         pool = get_db_pool()
         if pool is not None:
             pg_sql = translate_sqlite_sql_to_postgres(sql)
-            checkout_timeout = float(os.getenv("PG_POOL_CHECKOUT_TIMEOUT", "8.0"))
+            checkout_timeout = _get_pg_checkout_timeout()
             for attempt in range(2):
                 try:
                     from psycopg.rows import dict_row
@@ -1250,7 +1346,7 @@ def safe_query(sql: str, params: tuple = ()) -> list:
                         with direct_conn.cursor(row_factory=dict_row) as cur:
                             getattr(cur, "execute")(pg_sql, params)
                             res = [sanitize_for_json(dict(r)) for r in cur.fetchall()]
-                    _record_pg_success()
+                    _record_pg_success(reset_pool_timeouts=False)
                     return res
                 except Exception as direct_err:
                     logger.error("Direct connection fallback for query failed: %s", direct_err)
@@ -1264,7 +1360,7 @@ def safe_query(sql: str, params: tuple = ()) -> list:
                     with conn.cursor(row_factory=dict_row) as cur:
                         getattr(cur, "execute")(pg_sql, params)
                         res = [sanitize_for_json(dict(r)) for r in cur.fetchall()]
-                _record_pg_success()
+                _record_pg_success(reset_pool_timeouts=False)
                 return res
             except Exception as e:
                 _trip_pg_circuit_breaker(60.0, str(e))

@@ -24,6 +24,7 @@ from __future__ import annotations
 import enum
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -186,6 +187,7 @@ class DerivativeExpiryManager:
     def __init__(self):
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._started_pid: Optional[int] = None
         self._stop_event = threading.Event()
         self._interval_seconds = 8.0
         self._retry_backoffs = [2.0, 5.0, 10.0]
@@ -953,11 +955,18 @@ class DerivativeExpiryManager:
         logger.info("[-] DerivativeExpiryManager background monitor worker stopped.")
 
     def start(self) -> None:
-        """Starts the background worker thread gracefully."""
+        """Starts the background worker thread gracefully (fork-safe across Gunicorn workers)."""
+        current_pid = os.getpid()
         with self._lock:
-            if self._running:
+            if (
+                self._running
+                and self._started_pid == current_pid
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
                 return
             self._running = True
+            self._started_pid = current_pid
             self._stop_event.clear()
             self._thread = threading.Thread(target=self._worker_loop, name="DerivativeExpiryManagerThread", daemon=True)
             self._thread.start()

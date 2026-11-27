@@ -44,11 +44,21 @@ class ProviderService:
         self._lock = threading.RLock()
         self.registry = get_provider_registry()
         self._gateway_url = "http://127.0.0.1:5051"
+        self._defaults_initialized = False
+        if not (getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST")):
+            self._init_db_defaults()
+
+    def ensure_db_defaults(self) -> None:
+        """Initializes provider configs and role selections once (safe for post-bind startup)."""
+        if self._defaults_initialized:
+            return
         self._init_db_defaults()
 
     def _init_db_defaults(self) -> None:
         """Initializes provider configs and role selections in database if not present."""
         with self._lock:
+            if self._defaults_initialized:
+                return
             try:
                 # Seed default roles
                 for role_k, default_p in self.DEFAULT_ROLES.items():
@@ -97,6 +107,7 @@ class ProviderService:
                         )
             except Exception as e:
                 logger.debug("Provider control configs DB notice: %s", e)
+            self._defaults_initialized = True
 
     def _check_is_configured(self, provider_id: str) -> bool:
         """Checks if provider has required credentials in env or storage."""

@@ -4,6 +4,7 @@ Stock Database Repository
 Manages SQLite storage for stock metadata, user watchlists, favorites, and saved screens.
 """
 
+import os
 import sqlite3
 import json
 import logging
@@ -146,8 +147,9 @@ class StockRepository:
                 return True
 
 
-# Initialize schema
-try:
-    StockRepository.init_schema()
-except Exception as e:
-    logger.warning(f"StockRepository init_schema notice: {e}")
+# Initialize schema at import only outside PG production (PG prod runs inside _async_startup_maintenance)
+if not (getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST")):
+    try:
+        StockRepository.init_schema()
+    except Exception as e:
+        logger.warning(f"StockRepository init_schema notice: {e}")

@@ -21,6 +21,7 @@ import secrets
 import hashlib
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, List, Tuple
 
@@ -356,8 +357,64 @@ TOTPManager.hash_recovery_code = RecoveryCodesManager.hash_recovery_code
 _SESSION_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _NEGATIVE_SESSION_CACHE: Dict[str, float] = {}
 _LAST_ACTIVITY_UPDATE: Dict[str, float] = {}
+_SESSION_CACHE_LOCK = threading.RLock()
 _SESSION_CACHE_TTL_SEC = 60.0
 _ACTIVITY_UPDATE_INTERVAL_SEC = 300.0
+_MAX_SESSION_CACHE_SIZE = 5000
+
+_session_activity_executor: Optional[ThreadPoolExecutor] = None
+_session_activity_executor_pid: Optional[int] = None
+_session_activity_executor_lock = threading.Lock()
+
+
+def _reset_auth_caches_after_fork() -> None:
+    """Resets thread locks and activity executor in forked child worker processes."""
+    global _SESSION_CACHE_LOCK, _session_activity_executor, _session_activity_executor_pid, _session_activity_executor_lock
+    _SESSION_CACHE_LOCK = threading.RLock()
+    _session_activity_executor = None
+    _session_activity_executor_pid = None
+    _session_activity_executor_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_auth_caches_after_fork)
+
+
+def _dispatch_session_activity_update(session_id: str) -> None:
+    """Updates session activity via a bounded fork-safe worker pool instead of raw per-request threads."""
+    global _session_activity_executor, _session_activity_executor_pid
+    current_pid = os.getpid()
+    try:
+        if _session_activity_executor is None or _session_activity_executor_pid != current_pid:
+            with _session_activity_executor_lock:
+                if _session_activity_executor is None or _session_activity_executor_pid != current_pid:
+                    _session_activity_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-activity")
+                    _session_activity_executor_pid = current_pid
+        _session_activity_executor.submit(db.update_session_activity, session_id)
+    except Exception:
+        pass
+
+
+def _prune_session_caches_locked(now_ts: float) -> None:
+    """Bounds in-memory session cache size and evicts stale negative/activity entries (caller holds _SESSION_CACHE_LOCK)."""
+    if len(_NEGATIVE_SESSION_CACHE) > _MAX_SESSION_CACHE_SIZE:
+        expired_neg = [k for k, exp in _NEGATIVE_SESSION_CACHE.items() if exp <= now_ts]
+        for k in expired_neg:
+            _NEGATIVE_SESSION_CACHE.pop(k, None)
+        while len(_NEGATIVE_SESSION_CACHE) > _MAX_SESSION_CACHE_SIZE:
+            _NEGATIVE_SESSION_CACHE.pop(next(iter(_NEGATIVE_SESSION_CACHE)), None)
+    if len(_SESSION_CACHE) > _MAX_SESSION_CACHE_SIZE:
+        expired_pos = [k for k, (ts, _) in _SESSION_CACHE.items() if (now_ts - ts) >= _SESSION_CACHE_TTL_SEC]
+        for k in expired_pos:
+            _SESSION_CACHE.pop(k, None)
+        while len(_SESSION_CACHE) > _MAX_SESSION_CACHE_SIZE:
+            _SESSION_CACHE.pop(next(iter(_SESSION_CACHE)), None)
+    if len(_LAST_ACTIVITY_UPDATE) > _MAX_SESSION_CACHE_SIZE:
+        stale_act = [k for k, ts in _LAST_ACTIVITY_UPDATE.items() if (now_ts - ts) > (_ACTIVITY_UPDATE_INTERVAL_SEC * 2)]
+        for k in stale_act:
+            _LAST_ACTIVITY_UPDATE.pop(k, None)
+        while len(_LAST_ACTIVITY_UPDATE) > _MAX_SESSION_CACHE_SIZE:
+            _LAST_ACTIVITY_UPDATE.pop(next(iter(_LAST_ACTIVITY_UPDATE)), None)
 
 
 class SessionManager:
@@ -370,12 +427,13 @@ class SessionManager:
     @staticmethod
     def invalidate_cache(token_hash: Optional[str] = None):
         """Clears in-memory session cache for a specific token or entirely."""
-        if token_hash:
-            _SESSION_CACHE.pop(token_hash, None)
-            _NEGATIVE_SESSION_CACHE.pop(token_hash, None)
-        else:
-            _SESSION_CACHE.clear()
-            _NEGATIVE_SESSION_CACHE.clear()
+        with _SESSION_CACHE_LOCK:
+            if token_hash:
+                _SESSION_CACHE.pop(token_hash, None)
+                _NEGATIVE_SESSION_CACHE.pop(token_hash, None)
+            else:
+                _SESSION_CACHE.clear()
+                _NEGATIVE_SESSION_CACHE.clear()
 
     @staticmethod
     def create_session(user_id: str, device_name: str = "Browser", ip_address: str = "127.0.0.1", user_agent: str = "") -> Tuple[str, Dict[str, Any]]:
@@ -407,9 +465,11 @@ class SessionManager:
 
         db.create_user_session(session_dict)
         now_ts = time.time()
-        _LAST_ACTIVITY_UPDATE[session_id] = now_ts
-        _SESSION_CACHE[token_hash] = (now_ts, dict(session_dict))
-        _NEGATIVE_SESSION_CACHE.pop(token_hash, None)
+        with _SESSION_CACHE_LOCK:
+            _LAST_ACTIVITY_UPDATE[session_id] = now_ts
+            _SESSION_CACHE[token_hash] = (now_ts, dict(session_dict))
+            _NEGATIVE_SESSION_CACHE.pop(token_hash, None)
+            _prune_session_caches_locked(now_ts)
         return raw_token, session_dict
 
     @staticmethod
@@ -431,11 +491,13 @@ class SessionManager:
         today_local = datetime.now().strftime("%Y-%m-%d")
         today_utc = now.strftime("%Y-%m-%d")
 
-        # 1. Fast in-memory hit
-        if _NEGATIVE_SESSION_CACHE.get(token_hash, 0.0) > now_ts:
-            return None
+        # 1. Fast in-memory hit (thread-safe)
+        cached_entry = None
+        with _SESSION_CACHE_LOCK:
+            if _NEGATIVE_SESSION_CACHE.get(token_hash, 0.0) > now_ts:
+                return None
+            cached_entry = _SESSION_CACHE.get(token_hash)
 
-        cached_entry = _SESSION_CACHE.get(token_hash)
         if cached_entry:
             cached_at, cached_session = cached_entry
             if now_ts - cached_at < _SESSION_CACHE_TTL_SEC:
@@ -457,7 +519,8 @@ class SessionManager:
 
                 if cached_login_date and not is_same_day and not is_recent:
                     db.revoke_session(cached_session["session_id"])
-                    _SESSION_CACHE.pop(token_hash, None)
+                    with _SESSION_CACHE_LOCK:
+                        _SESSION_CACHE.pop(token_hash, None)
                     return None
 
                 # Check absolute expiration on cached item
@@ -469,26 +532,30 @@ class SessionManager:
                             exp_dt = exp_dt.replace(tzinfo=timezone.utc)
                         if now >= exp_dt:
                             db.revoke_session(cached_session["session_id"])
-                            _SESSION_CACHE.pop(token_hash, None)
+                            with _SESSION_CACHE_LOCK:
+                                _SESSION_CACHE.pop(token_hash, None)
                             return None
                     except Exception:
                         pass
 
-                # Throttle database activity update to at most once per 300s, dispatching asynchronously
-                last_act = _LAST_ACTIVITY_UPDATE.get(cached_session["session_id"], 0.0)
-                if now_ts - last_act > _ACTIVITY_UPDATE_INTERVAL_SEC:
-                    _LAST_ACTIVITY_UPDATE[cached_session["session_id"]] = now_ts
-                    try:
-                        threading.Thread(target=db.update_session_activity, args=(cached_session["session_id"],), daemon=True).start()
-                    except Exception:
-                        pass
-                return cached_session
+                # Throttle database activity update to at most once per 300s via bounded pool
+                should_update_activity = False
+                with _SESSION_CACHE_LOCK:
+                    last_act = _LAST_ACTIVITY_UPDATE.get(cached_session["session_id"], 0.0)
+                    if now_ts - last_act > _ACTIVITY_UPDATE_INTERVAL_SEC:
+                        _LAST_ACTIVITY_UPDATE[cached_session["session_id"]] = now_ts
+                        should_update_activity = True
+                if should_update_activity:
+                    _dispatch_session_activity_update(cached_session["session_id"])
+                return dict(cached_session)
 
         # 2. Database fetch
         session = db.get_user_session_by_token_hash(token_hash)
         if not session:
-            _NEGATIVE_SESSION_CACHE[token_hash] = now_ts + 10.0
-            _SESSION_CACHE.pop(token_hash, None)
+            with _SESSION_CACHE_LOCK:
+                _NEGATIVE_SESSION_CACHE[token_hash] = now_ts + 10.0
+                _SESSION_CACHE.pop(token_hash, None)
+                _prune_session_caches_locked(now_ts)
             return None
 
         # 3. Daily Login Rule: verify session belongs to current calendar day or was created within 24h
@@ -509,7 +576,8 @@ class SessionManager:
 
         if session_login_date and not is_same_day and not is_recent:
             db.revoke_session(session["session_id"])
-            _SESSION_CACHE.pop(token_hash, None)
+            with _SESSION_CACHE_LOCK:
+                _SESSION_CACHE.pop(token_hash, None)
             return None
 
         # 4. Check absolute session expiration (midnight tonight or 24-hour daily lifetime)
@@ -521,7 +589,8 @@ class SessionManager:
                     exp_dt = exp_dt.replace(tzinfo=timezone.utc)
                 if now >= exp_dt:
                     db.revoke_session(session["session_id"])
-                    _SESSION_CACHE.pop(token_hash, None)
+                    with _SESSION_CACHE_LOCK:
+                        _SESSION_CACHE.pop(token_hash, None)
                     return None
             except Exception:
                 pass
@@ -535,22 +604,25 @@ class SessionManager:
                     last_active = last_active.replace(tzinfo=timezone.utc)
                 if (now - last_active).total_seconds() > (SessionManager.IDLE_TIMEOUT_MINUTES * 60):
                     db.revoke_session(session["session_id"])
-                    _SESSION_CACHE.pop(token_hash, None)
+                    with _SESSION_CACHE_LOCK:
+                        _SESSION_CACHE.pop(token_hash, None)
                     return None
         except Exception:
             pass
 
-        # Update activity in DB if due (non-blocking daemon thread)
-        last_act = _LAST_ACTIVITY_UPDATE.get(session["session_id"], 0.0)
-        if now_ts - last_act > _ACTIVITY_UPDATE_INTERVAL_SEC:
-            _LAST_ACTIVITY_UPDATE[session["session_id"]] = now_ts
-            try:
-                threading.Thread(target=db.update_session_activity, args=(session["session_id"],), daemon=True).start()
-            except Exception:
-                pass
+        # Update activity in DB if due via bounded pool
+        should_update_activity = False
+        with _SESSION_CACHE_LOCK:
+            last_act = _LAST_ACTIVITY_UPDATE.get(session["session_id"], 0.0)
+            if now_ts - last_act > _ACTIVITY_UPDATE_INTERVAL_SEC:
+                _LAST_ACTIVITY_UPDATE[session["session_id"]] = now_ts
+                should_update_activity = True
+            _SESSION_CACHE[token_hash] = (now_ts, dict(session))
+            _prune_session_caches_locked(now_ts)
+        if should_update_activity:
+            _dispatch_session_activity_update(session["session_id"])
 
-        _SESSION_CACHE[token_hash] = (now_ts, session)
-        return session
+        return dict(session)
 
 
 class StepUpAuthenticationService:

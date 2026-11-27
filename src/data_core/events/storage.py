@@ -54,7 +54,20 @@ class AuditEventStorage:
     def __init__(self):
         self._lock = threading.RLock()
         self._initialized = False
+        self._deferred_startup_events: List[NormalizedEvent] = []
+        if not (getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST")):
+            self._init_db()
+
+    def ensure_initialized(self) -> None:
+        """Initializes schema and flushes any events buffered before post-bind startup."""
         self._init_db()
+        pending: List[NormalizedEvent] = []
+        with self._lock:
+            if self._deferred_startup_events:
+                pending = list(self._deferred_startup_events)
+                self._deferred_startup_events.clear()
+        for ev in pending:
+            self.append_event(ev)
 
     def _get_connection(self) -> sqlite3.Connection:
         return db.get_connection()
@@ -64,6 +77,7 @@ class AuditEventStorage:
         with self._lock:
             if self._initialized:
                 return
+            conn = None
             try:
                 conn = self._get_connection()
                 cursor = conn.cursor()
@@ -181,6 +195,13 @@ class AuditEventStorage:
 
     def append_event(self, event: NormalizedEvent) -> None:
         """Appends a normalized event to immutable storage (append-only)."""
+        if not self._initialized:
+            if getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST"):
+                with self._lock:
+                    if not self._initialized and len(self._deferred_startup_events) < 256:
+                        self._deferred_startup_events.append(event)
+                        return
+            self._init_db()
         conn = None
         try:
             conn = self._get_connection()

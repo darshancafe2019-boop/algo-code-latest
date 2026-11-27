@@ -7,6 +7,7 @@ strategy definitions compatible with the live trading and backtesting engines.
 
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -92,7 +93,8 @@ DEFAULT_STRATEGY_TEMPLATES = [
 
 
 def init_strategy_builder_schema() -> None:
-    """Ensure strategy_definitions table exists in SQLite database."""
+    """Ensure strategy_definitions table exists in database."""
+    conn = None
     try:
         conn = db.get_connection()
         conn.execute("""
@@ -110,16 +112,24 @@ def init_strategy_builder_schema() -> None:
             )
         """)
         conn.commit()
-        conn.close()
     except Exception as e:
         logger.error(f"Error initializing custom_strategy_definitions table: {e}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 class StrategyBuilder:
     """Compiles and evaluates rule-based visual trading strategies."""
 
     def __init__(self):
-        init_strategy_builder_schema()
+        self._schema_initialized = False
+        if not (getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST")):
+            init_strategy_builder_schema()
+            self._schema_initialized = True
 
     def get_all_strategies(self) -> List[Dict[str, Any]]:
         """Return combined catalog of built-in templates and user custom strategies."""

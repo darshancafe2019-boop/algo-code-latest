@@ -19,10 +19,12 @@ logger = logging.getLogger("PnLDashboardEngine")
 
 
 def _get_connection():
-    """Acquires SQLite connection with timeout."""
+    """Acquires authoritative database connection (never falls back to SQLite in PostgreSQL production)."""
     try:
         return db.get_connection()
     except Exception:
+        if getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False):
+            raise
         conn = sqlite3.connect(str(config.DB_PATH), timeout=30.0)
         conn.row_factory = sqlite3.Row
         return conn

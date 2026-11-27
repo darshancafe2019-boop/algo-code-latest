@@ -283,10 +283,21 @@ class BotDeploymentEngine:
         # same registry used by UI/provider code even if constructed elsewhere.
         self.subscriptions = SubscriptionOrchestrator()
         self._processed_idempotency_keys: set = set()
-        self._init_db()
-        self._load_persisted_fleet()
-        if not self._bots:
-            self._bootstrap_sample_fleet()
+        self._db_bootstrapped: bool = False
+        from src import config as _app_config
+        if not (getattr(_app_config, "IS_POSTGRES", False) and getattr(_app_config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST")):
+            self.ensure_bootstrapped()
+
+    def ensure_bootstrapped(self) -> None:
+        """Initializes persisted bots schema and loads fleet once (safe for post-bind deferred startup)."""
+        with self._lock:
+            if self._db_bootstrapped:
+                return
+            self._init_db()
+            self._load_persisted_fleet()
+            if not self._bots:
+                self._bootstrap_sample_fleet()
+            self._db_bootstrapped = True
 
     def _init_db(self):
         """Creates the data_core_persisted_bots table if it does not exist."""
@@ -507,10 +518,12 @@ class BotDeploymentEngine:
             return bot
 
     def get_bot(self, bot_id: str) -> Optional[BotDeploymentItem]:
+        self.ensure_bootstrapped()
         with self._lock:
             return self._bots.get(bot_id)
 
     def get_all_bots(self, environment: Optional[Environment] = None) -> List[BotDeploymentItem]:
+        self.ensure_bootstrapped()
         with self._lock:
             bots = list(self._bots.values())
             if environment:

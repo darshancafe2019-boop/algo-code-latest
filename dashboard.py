@@ -237,9 +237,12 @@ def _format_ws_quote(symbol: str, t_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-# Bootstrap administrative identity and verify database authorization
+# Fast database verification at import time; heavy admin/DDL bootstrap defers until post-bind in PG prod
 try:
-    global_auth_manager.initialize_bootstrap_admin()
+    if getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST"):
+        db.init_db(fast_boot=True)
+    else:
+        global_auth_manager.initialize_bootstrap_admin()
 except Exception as _bootstrap_err:
     logger.warning(f"Bootstrap admin initialization warning: {_bootstrap_err}")
 
@@ -645,14 +648,15 @@ def handle_uncaught_exception(e):
         }
     }), 500
 
-# Explicitly initialize database schema once at server startup
+# Explicitly initialize database schema once at server startup (heavy DDL/admin bootstrap defers past bind in PG prod)
 db.init_db()
-audit.init_audit_db()
-try:
-    from src.security_auth import global_auth_manager
-    global_auth_manager.bootstrap_default_admin_if_needed()
-except Exception as auth_boot_err:
-    logger.warning(f"Notice: Failed to bootstrap default admin user: {auth_boot_err}")
+if not (getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST")):
+    audit.init_audit_db()
+    try:
+        from src.security_auth import global_auth_manager
+        global_auth_manager.bootstrap_default_admin_if_needed()
+    except Exception as auth_boot_err:
+        logger.warning(f"Notice: Failed to bootstrap default admin user: {auth_boot_err}")
 
 # Register Market Data Stocks & Futures Blueprints
 try:
@@ -933,29 +937,76 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_runtime_threads_after_fork)
 
 
-def _ensure_runtime_threads_started() -> None:
-    """Starts daemon runtime threads inside the active worker process (survives Gunicorn fork)."""
-    global _runtime_threads_pid
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-    current_pid = os.getpid()
-    if _runtime_threads_pid == current_pid:
-        return
-    with _runtime_threads_lock:
-        if _runtime_threads_pid == current_pid:
-            return
-        threading.Thread(target=background_price_loop, daemon=True, name="FleetEvaluationEngine").start()
-        threading.Thread(target=background_server_heartbeat_loop, daemon=True, name="ServerHeartbeat").start()
-        _runtime_threads_pid = current_pid
-
-
-if not os.environ.get("PYTEST_CURRENT_TEST"):
-    _ensure_runtime_threads_started()
-
-# Server Startup Reconciliation & Audit
-welcome_summary_data = db.reconcile_stale_bot_statuses()
+# Server Startup Reconciliation & Audit (deferred past Gunicorn bind in PG production)
+welcome_summary_data: Dict[str, Any] = {}
+_is_deferred_pg_prod_boot = bool(
+    getattr(config, "IS_POSTGRES", False)
+    and getattr(config, "IS_PRODUCTION", False)
+    and not os.environ.get("PYTEST_CURRENT_TEST")
+)
+if not _is_deferred_pg_prod_boot:
+    welcome_summary_data = db.reconcile_stale_bot_statuses()
 
 def _async_startup_maintenance():
+    global welcome_summary_data
+    try:
+        if getattr(config, "IS_POSTGRES", False):
+            db.sync_postgres_schema_idempotent()
+    except Exception as ex:
+        logger.warning(f"Deferred PostgreSQL schema sync warning: {ex}")
+    try:
+        audit.init_audit_db()
+    except Exception as ex:
+        logger.debug(f"Deferred audit schema init notice: {ex}")
+    try:
+        from src.trade_ledger import init_trade_ledger_schema
+        init_trade_ledger_schema()
+    except Exception as ex:
+        logger.debug(f"Deferred trade ledger schema init notice: {ex}")
+    try:
+        from src.strategy_builder import init_strategy_builder_schema
+        init_strategy_builder_schema()
+    except Exception as ex:
+        logger.debug(f"Deferred strategy builder schema init notice: {ex}")
+    try:
+        from src.process_manager import multi_bot_manager
+        multi_bot_manager.reconcile_startup()
+    except Exception as ex:
+        logger.debug(f"Deferred multi_bot_manager reconciliation notice: {ex}")
+    try:
+        from src.data_core.bots.deployment_engine import deployment_engine
+        deployment_engine.ensure_bootstrapped()
+    except Exception as ex:
+        logger.debug(f"Deferred deployment_engine bootstrap notice: {ex}")
+    try:
+        from market_data.stocks.service import global_stock_service
+        global_stock_service.sync_repository_deferred()
+    except Exception as ex:
+        logger.debug(f"Deferred stock repository sync notice: {ex}")
+    try:
+        from src.data_core.events.storage import global_audit_storage
+        global_audit_storage.ensure_initialized()
+    except Exception as ex:
+        logger.debug(f"Deferred global audit storage init notice: {ex}")
+    try:
+        from src.provider_manager.provider_service import global_provider_service
+        global_provider_service.ensure_db_defaults()
+    except Exception as ex:
+        logger.debug(f"Deferred provider defaults sync notice: {ex}")
+    try:
+        global_auth_manager.initialize_bootstrap_admin()
+    except Exception as ex:
+        logger.warning(f"Deferred bootstrap admin initialization warning: {ex}")
+    try:
+        from src import bot_wizard_service
+        bot_wizard_service.start_deferred_startup_tasks()
+    except Exception as ex:
+        logger.debug(f"Deferred bot wizard startup note: {ex}")
+    try:
+        if _is_deferred_pg_prod_boot:
+            welcome_summary_data = db.reconcile_stale_bot_statuses()
+    except Exception as ex:
+        logger.warning(f"Deferred bot reconciliation warning: {ex}")
     try:
         report = db.audit_and_clean_db()
         logger.info(f"Startup DB Audit completed: {report}")
@@ -974,8 +1025,26 @@ def _async_startup_maintenance():
     except Exception as ex:
         logger.debug(f"Status pre-seed notice: {ex}")
 
+
+def _ensure_runtime_threads_started() -> None:
+    """Starts daemon runtime & bootstrap threads inside the active worker process (survives Gunicorn fork)."""
+    global _runtime_threads_pid
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    current_pid = os.getpid()
+    if _runtime_threads_pid == current_pid:
+        return
+    with _runtime_threads_lock:
+        if _runtime_threads_pid == current_pid:
+            return
+        threading.Thread(target=background_price_loop, daemon=True, name="FleetEvaluationEngine").start()
+        threading.Thread(target=background_server_heartbeat_loop, daemon=True, name="ServerHeartbeat").start()
+        threading.Thread(target=_async_startup_maintenance, daemon=True, name="StartupDBAudit").start()
+        _runtime_threads_pid = current_pid
+
+
 if not os.environ.get("PYTEST_CURRENT_TEST"):
-    threading.Thread(target=_async_startup_maintenance, daemon=True, name="StartupDBAudit").start()
+    _ensure_runtime_threads_started()
 else:
     db.seed_default_bots_if_empty()
 

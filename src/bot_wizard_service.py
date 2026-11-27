@@ -155,7 +155,21 @@ def detect_bot_currency(symbol: str = "", exchange: str = "", provider: str = ""
     return "USD"
 
 
-_ensure_schema()
+import threading
+
+_deferred_startup_pid: Optional[int] = None
+_deferred_startup_lock = threading.Lock()
+
+
+def _reset_bot_wizard_startup_after_fork() -> None:
+    global _deferred_startup_pid, _deferred_startup_lock
+    _deferred_startup_pid = None
+    _deferred_startup_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_bot_wizard_startup_after_fork)
+
 
 def _start_engine_recovery_deferred():
     time.sleep(1.0)
@@ -165,8 +179,29 @@ def _start_engine_recovery_deferred():
     except Exception as _re:
         logger.debug(f"Engine recovery deferred note: {_re}")
 
-import threading
-threading.Thread(target=_start_engine_recovery_deferred, daemon=True, name="EngineRecoveryInit").start()
+
+def start_deferred_startup_tasks() -> None:
+    """Ensures bot wizard schema and spawns EngineRecoveryInit once per live worker process."""
+    global _deferred_startup_pid
+    current_pid = os.getpid()
+    if _deferred_startup_pid == current_pid:
+        return
+    with _deferred_startup_lock:
+        if _deferred_startup_pid == current_pid:
+            return
+        try:
+            _ensure_schema()
+        except Exception as schema_err:
+            logger.warning(f"Bot wizard deferred schema note: {schema_err}")
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            threading.Thread(target=_start_engine_recovery_deferred, daemon=True, name="EngineRecoveryInit").start()
+        _deferred_startup_pid = current_pid
+
+
+if not (getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST")):
+    _ensure_schema()
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        start_deferred_startup_tasks()
 
 # In-memory snapshot cache (bot_id -> (timestamp, snapshot_dict))
 _bot_snapshot_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}

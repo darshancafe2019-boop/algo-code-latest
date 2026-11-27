@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -292,7 +293,10 @@ class AuthoritativeTradeLedger:
     """
 
     def __init__(self):
-        init_trade_ledger_schema()
+        self._schema_initialized = False
+        if not (getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST")):
+            init_trade_ledger_schema()
+            self._schema_initialized = True
 
     def record_new_trade(self, trade_data: Dict[str, Any]) -> Tuple[bool, int, str]:
         """

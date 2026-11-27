@@ -9,7 +9,9 @@ Authoritative High-Level Service orchestrating:
 - Data Quality & Health Telemetry
 """
 
+import os
 from typing import Dict, Any, List, Optional
+from src import config
 from market_data.stocks.models import (
     StockInstrument,
     NormalizedStockQuote,
@@ -36,17 +38,36 @@ class StockMarketDataService:
     """Unified Orchestration Service for Stocks Universe."""
 
     def __init__(self):
+        self._pending_repo_stocks = None
+        self._repo_synced = False
         self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
-        """Runs initial discovery if catalog is empty."""
+        """Runs initial discovery if catalog is empty; defers 5k+ DB bulk upsert past worker bind in PG prod."""
         if global_stock_master.count() == 0:
             stocks = global_stock_discovery_engine.discover_all_stocks()
+            if getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST"):
+                self._pending_repo_stocks = stocks
+                return
             try:
+                StockRepository.init_schema()
                 StockRepository.bulk_upsert_instruments(stocks)
+                self._repo_synced = True
             except Exception as e:
                 import logging
                 logging.getLogger("StockService").warning("Initial stock repository sync notice: %s", e)
+
+    def sync_repository_deferred(self) -> None:
+        """Flushes discovered stocks to PostgreSQL repository after server bind."""
+        if self._repo_synced:
+            return
+        stocks = self._pending_repo_stocks or global_stock_master.get_all()
+        if not stocks:
+            stocks = global_stock_discovery_engine.discover_all_stocks()
+        StockRepository.init_schema()
+        StockRepository.bulk_upsert_instruments(stocks)
+        self._pending_repo_stocks = None
+        self._repo_synced = True
 
     def get_stocks(self, criteria: StockFilterCriteria) -> Dict[str, Any]:
         """Runs screener query and returns paginated enriched items."""

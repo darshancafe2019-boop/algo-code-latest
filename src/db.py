@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -374,11 +375,30 @@ def _is_pg_pool_workers_alive(pool) -> bool:
     return True
 
 
+_audit_executor: Optional[ThreadPoolExecutor] = None
+_audit_executor_pid: Optional[int] = None
+_audit_executor_lock = threading.Lock()
+
+
+def _get_audit_executor() -> ThreadPoolExecutor:
+    """Returns a bounded fork-safe ThreadPoolExecutor for asynchronous security audit writes."""
+    global _audit_executor, _audit_executor_pid
+    current_pid = os.getpid()
+    if _audit_executor is not None and _audit_executor_pid == current_pid:
+        return _audit_executor
+    with _audit_executor_lock:
+        if _audit_executor is None or _audit_executor_pid != current_pid:
+            _audit_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="audit-writer")
+            _audit_executor_pid = current_pid
+        return _audit_executor
+
+
 def _on_fork_reset_pg_state() -> None:
     """POSIX after-fork hook: discards inherited parent pool without touching parent sockets/locks."""
     global _pg_pool, _pg_pool_pid, _pg_pool_lock, _pg_circuit_broken_until
     global _pg_consecutive_failures, _pg_pool_consecutive_timeouts
     global _pg_pool_last_usage_ms, _pg_pool_last_recycle_at, _direct_pg_semaphore
+    global _audit_executor, _audit_executor_pid, _audit_executor_lock
     _pg_pool = None
     _pg_pool_pid = None
     _pg_pool_lock = threading.Lock()
@@ -388,6 +408,9 @@ def _on_fork_reset_pg_state() -> None:
     _pg_pool_last_usage_ms = -1
     _pg_pool_last_recycle_at = -60.0
     _direct_pg_semaphore = threading.Semaphore(4)
+    _audit_executor = None
+    _audit_executor_pid = None
+    _audit_executor_lock = threading.Lock()
 
 
 def _close_pg_pool_on_exit() -> None:
@@ -700,8 +723,8 @@ def get_db_pool():
                         min_size=min_conns,
                         max_size=max_conns,
                         timeout=pool_timeout,
-                        max_idle=45.0,
-                        max_lifetime=300.0,
+                        max_idle=30.0,
+                        max_lifetime=240.0,
                         reconnect_timeout=10.0,
                         check=_fast_check_connection,
                         open=True,
@@ -1406,7 +1429,140 @@ def safe_query_one(sql: str, params: tuple = ()) -> Optional[dict]:
     return rows[0] if rows else None
 
 
-def init_db(force: bool = False) -> None:
+_pg_schema_synced = False
+_pg_schema_sync_lock = threading.Lock()
+
+
+def sync_postgres_schema_idempotent(force: bool = False) -> None:
+    """Synchronizes PostgreSQL supplemental tables, columns, composite indexes, and sequences.
+    Separated from init_db() so production Gunicorn workers can bind $PORT immediately
+    and run schema/index synchronization once post-bind without triggering hibernate wake timeouts.
+    """
+    global _pg_schema_synced
+    if not getattr(config, "IS_POSTGRES", False):
+        return
+    with _pg_schema_sync_lock:
+        if _pg_schema_synced and not force:
+            return
+        pool = get_db_pool()
+        if pool is None:
+            return
+        try:
+            with pool.connection(timeout=max(_get_pg_checkout_timeout(), 3.0)) as conn:
+                with conn.cursor() as cur:
+                    try:
+                        cur.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS bot_config_versions (
+                                id SERIAL PRIMARY KEY,
+                                bot_id VARCHAR(128) NOT NULL,
+                                version INTEGER NOT NULL,
+                                config_hash VARCHAR(64) NOT NULL,
+                                config_json TEXT NOT NULL,
+                                created_by VARCHAR(64) DEFAULT 'Trader',
+                                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                                change_reason TEXT DEFAULT ''
+                            );
+                            """
+                        )
+                    except Exception as ddl_err:
+                        logger.debug("PostgreSQL bot_config_versions DDL notice: %s", ddl_err)
+
+                    try:
+                        cur.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS bot_drafts (
+                                id VARCHAR(128) PRIMARY KEY,
+                                name VARCHAR(128) NOT NULL,
+                                draft_json TEXT NOT NULL,
+                                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                                owner_id VARCHAR(64) DEFAULT 'primary_trader'
+                            );
+                            """
+                        )
+                    except Exception as ddl_err:
+                        logger.debug("PostgreSQL bot_drafts DDL notice: %s", ddl_err)
+
+                    for col_def in [
+                        "slug VARCHAR(128)",
+                        "config_version INTEGER DEFAULT 1",
+                        "data_provider_id VARCHAR(64) DEFAULT 'ccxt_binance'",
+                        "broker_id VARCHAR(64) DEFAULT 'paper_simulator'",
+                        "canonical_instrument_id VARCHAR(128) DEFAULT ''",
+                        "config_hash VARCHAR(64) DEFAULT ''"
+                    ]:
+                        try:
+                            getattr(cur, "execute")(f"ALTER TABLE bot_instances ADD COLUMN IF NOT EXISTS {col_def};")
+                        except Exception:
+                            pass
+
+                    try:
+                        getattr(cur, "execute")("ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid VARCHAR(128) UNIQUE;")
+                    except Exception:
+                        pass
+
+                    pg_indexes = [
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_user_sessions_lookup" ON "user_sessions"("token_hash", "is_revoked", "expires_at");',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_trades_log_query" ON "trades_log"("execution_mode", "status", "timestamp" DESC);',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_bot_instances_query" ON "bot_instances"("execution_mode", "status");',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_system_health_ts" ON "system_health"("last_updated" DESC);',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_bot_config_versions" ON "bot_config_versions"("bot_id", "version" DESC);',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_bot_instances_slug" ON "bot_instances"("slug");',
+                        'CREATE INDEX IF NOT EXISTS "idx_users_supabase_uid" ON "users"("supabase_uid");',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_orders_bot_id" ON "orders"("bot_id");',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_orders_status" ON "orders"("status");',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_trades_bot_id" ON "trades"("bot_id");',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_cap_ledger_cust_ts" ON "capital_ledger"("customer_id", "timestamp" DESC);',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_positions_status_qty_updated" ON "positions"("status", "quantity", "updated_at" DESC);',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_positions_bot_status" ON "positions"("bot_id", "status");',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_trades_log_exec_id" ON "trades_log"("execution_mode", "id" DESC);',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_trades_log_exec_bot_id" ON "trades_log"("execution_mode", "bot_id", "id" DESC);',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_auth_otp_lookup" ON "auth_otp_challenges"("recipient_email", "purpose", "expires_at" DESC);',
+                        'CREATE INDEX IF NOT EXISTS "idx_pg_sys_errors_status_fp" ON "system_errors"("status", "fingerprint");',
+                    ]
+                    for idx_sql in pg_indexes:
+                        try:
+                            getattr(cur, "execute")(idx_sql)
+                        except Exception:
+                            pass
+
+                    try:
+                        cur.execute("""
+                            SELECT c.table_name
+                            FROM information_schema.columns c
+                            JOIN information_schema.tables t ON c.table_name = t.table_name
+                            WHERE c.table_schema = 'public'
+                              AND t.table_type = 'BASE TABLE'
+                              AND c.column_name = 'id'
+                              AND c.column_default IS NULL
+                              AND c.data_type IN ('bigint', 'integer', 'smallint');
+                        """)
+                        missing_seqs = [r[0] for r in cur.fetchall()]
+                        for t_name in missing_seqs:
+                            seq_name = f"{t_name}_id_seq"
+                            cur.execute(f"CREATE SEQUENCE IF NOT EXISTS {seq_name};")
+                            cur.execute(f"SELECT COALESCE(MAX(id), 0) + 1 FROM {t_name};")
+                            seq_r = cur.fetchone()
+                            next_val = seq_r[0] if seq_r else 1
+                            cur.execute(f"ALTER SEQUENCE {seq_name} RESTART WITH {max(1, next_val)};")
+                            cur.execute(f"ALTER TABLE {t_name} ALTER COLUMN id SET DEFAULT nextval('{seq_name}');")
+                            try:
+                                cur.execute(f"ALTER SEQUENCE {seq_name} OWNED BY {t_name}.id;")
+                            except Exception:
+                                pass
+                        if missing_seqs:
+                            logger.info("Automatically generated and attached sequences for %d PostgreSQL tables: %s", len(missing_seqs), missing_seqs)
+                    except Exception as seq_err:
+                        logger.debug("PostgreSQL sequence check notice: %s", seq_err)
+                conn.commit()
+            _pg_schema_synced = True
+            logger.info("[OK] PostgreSQL schema, composite indexes, and sequences synchronized.")
+        except Exception as e:
+            logger.warning("PostgreSQL deferred schema sync notice: %s", e)
+
+
+def init_db(force: bool = False, fast_boot: Optional[bool] = None) -> None:
     """Create or verify database tables (PostgreSQL in production, SQLite in local dev)."""
     global _db_initialized
     with _db_init_lock:
@@ -1418,11 +1574,13 @@ def init_db(force: bool = False) -> None:
             validate_and_repair_sqlite()
 
         if getattr(config, "IS_POSTGRES", False):
-            logger.info("Initializing & verifying authoritative PostgreSQL connection...")
+            if fast_boot is None:
+                fast_boot = bool(getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST") and not force)
+            logger.info("Initializing & verifying authoritative PostgreSQL connection (fast_boot=%s)...", fast_boot)
             try:
                 pool = get_db_pool()
                 if pool is not None:
-                    with pool.connection(timeout=5.0) as conn:
+                    with pool.connection(timeout=_get_pg_checkout_timeout()) as conn:
                         with conn.cursor() as cur:
                             cur.execute("SELECT 1;")
                             critical_tables = [
@@ -1440,117 +1598,8 @@ def init_db(force: bool = False) -> None:
                                 logger.warning(err_msg)
                             else:
                                 logger.info("PostgreSQL database verified with all required tables: %s", found)
-
-                            # Attempt to create or ensure bot_config_versions and bot_drafts in PostgreSQL if permissions permit
-                            try:
-                                cur.execute(
-                                    """
-                                    CREATE TABLE IF NOT EXISTS bot_config_versions (
-                                        id SERIAL PRIMARY KEY,
-                                        bot_id VARCHAR(128) NOT NULL,
-                                        version INTEGER NOT NULL,
-                                        config_hash VARCHAR(64) NOT NULL,
-                                        config_json TEXT NOT NULL,
-                                        created_by VARCHAR(64) DEFAULT 'Trader',
-                                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                                        change_reason TEXT DEFAULT ''
-                                    );
-                                    """
-                                )
-                            except Exception as ddl_err:
-                                logger.debug("PostgreSQL bot_config_versions DDL notice: %s", ddl_err)
-
-                            try:
-                                cur.execute(
-                                    """
-                                    CREATE TABLE IF NOT EXISTS bot_drafts (
-                                        id VARCHAR(128) PRIMARY KEY,
-                                        name VARCHAR(128) NOT NULL,
-                                        draft_json TEXT NOT NULL,
-                                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                                        owner_id VARCHAR(64) DEFAULT 'primary_trader'
-                                    );
-                                    """
-                                )
-                            except Exception as ddl_err:
-                                logger.debug("PostgreSQL bot_drafts DDL notice: %s", ddl_err)
-
-                            # Ensure new columns exist on bot_instances in PostgreSQL
-                            for col_def in [
-                                "slug VARCHAR(128)",
-                                "config_version INTEGER DEFAULT 1",
-                                "data_provider_id VARCHAR(64) DEFAULT 'ccxt_binance'",
-                                "broker_id VARCHAR(64) DEFAULT 'paper_simulator'",
-                                "canonical_instrument_id VARCHAR(128) DEFAULT ''",
-                                "config_hash VARCHAR(64) DEFAULT ''"
-                            ]:
-                                try:
-                                    getattr(cur, "execute")(f"ALTER TABLE bot_instances ADD COLUMN IF NOT EXISTS {col_def};")
-                                except Exception:
-                                    pass
-
-                            # Ensure supabase_uid exists on users in PostgreSQL
-                            try:
-                                getattr(cur, "execute")("ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid VARCHAR(128) UNIQUE;")
-                            except Exception:
-                                pass
-
-                            # Ensure critical composite indexes exist in PostgreSQL
-                            pg_indexes = [
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_user_sessions_lookup" ON "user_sessions"("token_hash", "is_revoked", "expires_at");',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_trades_log_query" ON "trades_log"("execution_mode", "status", "timestamp" DESC);',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_bot_instances_query" ON "bot_instances"("execution_mode", "status");',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_system_health_ts" ON "system_health"("last_updated" DESC);',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_bot_config_versions" ON "bot_config_versions"("bot_id", "version" DESC);',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_bot_instances_slug" ON "bot_instances"("slug");',
-                                'CREATE INDEX IF NOT EXISTS "idx_users_supabase_uid" ON "users"("supabase_uid");',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_orders_bot_id" ON "orders"("bot_id");',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_orders_status" ON "orders"("status");',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_trades_bot_id" ON "trades"("bot_id");',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_cap_ledger_cust_ts" ON "capital_ledger"("customer_id", "timestamp" DESC);',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_positions_status_qty_updated" ON "positions"("status", "quantity", "updated_at" DESC);',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_positions_bot_status" ON "positions"("bot_id", "status");',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_trades_log_exec_id" ON "trades_log"("execution_mode", "id" DESC);',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_auth_otp_lookup" ON "auth_otp_challenges"("recipient_email", "purpose", "expires_at" DESC);',
-                                'CREATE INDEX IF NOT EXISTS "idx_pg_sys_errors_status_fp" ON "system_errors"("status", "fingerprint");',
-                            ]
-                            for idx_sql in pg_indexes:
-                                try:
-                                    getattr(cur, "execute")(idx_sql)
-                                except Exception:
-                                    pass
-
-                            # Ensure sequences are attached to tables with integer/bigint 'id' without a default
-                            try:
-                                cur.execute("""
-                                    SELECT c.table_name
-                                    FROM information_schema.columns c
-                                    JOIN information_schema.tables t ON c.table_name = t.table_name
-                                    WHERE c.table_schema = 'public'
-                                      AND t.table_type = 'BASE TABLE'
-                                      AND c.column_name = 'id'
-                                      AND c.column_default IS NULL
-                                      AND c.data_type IN ('bigint', 'integer', 'smallint');
-                                """)
-                                missing_seqs = [r[0] for r in cur.fetchall()]
-                                for t_name in missing_seqs:
-                                    seq_name = f"{t_name}_id_seq"
-                                    cur.execute(f"CREATE SEQUENCE IF NOT EXISTS {seq_name};")
-                                    cur.execute(f"SELECT COALESCE(MAX(id), 0) + 1 FROM {t_name};")
-                                    seq_r = cur.fetchone()
-                                    next_val = seq_r[0] if seq_r else 1
-                                    cur.execute(f"ALTER SEQUENCE {seq_name} RESTART WITH {max(1, next_val)};")
-                                    cur.execute(f"ALTER TABLE {t_name} ALTER COLUMN id SET DEFAULT nextval('{seq_name}');")
-                                    try:
-                                        cur.execute(f"ALTER SEQUENCE {seq_name} OWNED BY {t_name}.id;")
-                                    except Exception:
-                                        pass
-                                if missing_seqs:
-                                    logger.info("Automatically generated and attached sequences for %d PostgreSQL tables: %s", len(missing_seqs), missing_seqs)
-                            except Exception as seq_err:
-                                logger.debug("PostgreSQL sequence check notice: %s", seq_err)
-                        conn.commit()
+                    if not fast_boot:
+                        sync_postgres_schema_idempotent(force=force)
                     with _db_health_lock:
                         _db_health_state.update({
                             "status": "HEALTHY",
@@ -5465,6 +5514,7 @@ def log_signal(
     context: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Persist a strategy signal evaluation to the database."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -5480,6 +5530,12 @@ def log_signal(
         conn.close()
     except Exception as exc:  # pragma: no cover - defensive logging
         logger.error("Error logging signal to DB: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_trade_entry(
@@ -5495,6 +5551,7 @@ def log_trade_entry(
 ) -> int:
     """Log a new trade entry and return the generated trade row ID."""
     trade_id: int = -1
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -5512,6 +5569,12 @@ def log_trade_entry(
         logger.info("Logged trade entry in DB. ID: %s (Bot: %s, Strategy: %s)", trade_id, bot_id, strategy)
     except Exception as exc:
         logger.error("Error logging trade entry to DB: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return trade_id
 
 
@@ -5547,6 +5610,7 @@ def insert_trade_record(
 
 def log_trade_exit(trade_id: int, exit_price: float, result_pnl: float, reason: str = "") -> None:
     """Close an open trade and persist its finalized PnL."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -5564,6 +5628,12 @@ def log_trade_exit(trade_id: int, exit_price: float, result_pnl: float, reason: 
         logger.info("Updated trade exit in DB for ID: %s", trade_id)
     except Exception as exc:
         logger.error("Error logging trade exit to DB: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def close_all_open_positions_and_cancel_orders(reason: str = "TRADING HALTED: Emergency Kill Switch Triggered") -> Dict[str, int]:
@@ -5573,6 +5643,7 @@ def close_all_open_positions_and_cancel_orders(reason: str = "TRADING HALTED: Em
     """
     closed_positions_count = 0
     cancelled_orders_count = 0
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -5613,6 +5684,12 @@ def close_all_open_positions_and_cancel_orders(reason: str = "TRADING HALTED: Em
         )
     except Exception as exc:
         logger.error("Error during Kill Switch position close & order cancellation: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     return {"closed_positions": closed_positions_count, "cancelled_orders": cancelled_orders_count}
 
@@ -5635,6 +5712,7 @@ def create_pending_signal_approval(
 ) -> int:
     """Create a new pending signal approval entry for trader decision."""
     sig_id = -1
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -5656,12 +5734,19 @@ def create_pending_signal_approval(
         logger.info("Created pending signal approval ID %s for bot %s (%s @ $%.2f, status: WAITING_APPROVAL)", sig_id, bot_id, signal_type, price)
     except Exception as exc:
         logger.error("Error creating pending signal approval: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return sig_id
 
 
 def get_pending_signal_approvals(bot_id: Optional[str] = None) -> list[Dict[str, Any]]:
     """Retrieve active pending signal approvals waiting for decision."""
     results = []
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -5679,11 +5764,18 @@ def get_pending_signal_approvals(bot_id: Optional[str] = None) -> list[Dict[str,
         conn.close()
     except Exception as exc:
         logger.error("Error fetching pending signal approvals: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return results
 
 
 def resolve_pending_signal_approval(signal_id: int, action: str, decision_source: str = "Trader", new_status: Optional[str] = None) -> bool:
     """Update status of a pending signal approval once trader makes decision or state transitions."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -5704,6 +5796,12 @@ def resolve_pending_signal_approval(signal_id: int, action: str, decision_source
     except Exception as exc:
         logger.error("Error resolving pending signal approval %s: %s", signal_id, exc)
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 
@@ -5983,6 +6081,7 @@ def log_error(error_message: str, stack_trace: str = "", module: str = "", funct
 
 def log_heartbeat(status: str, details: Optional[Dict[str, Any]] = None) -> None:
     """Record a heartbeat from the runner cycle."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -5998,10 +6097,17 @@ def log_heartbeat(status: str, details: Optional[Dict[str, Any]] = None) -> None
         conn.close()
     except Exception as exc:
         logger.error("Error logging heartbeat to DB: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_bot_status(status: str, exchange_status: str, telegram_status: str, database_status: str, details: Optional[Dict[str, Any]] = None) -> None:
     """Persist a snapshot of the bot health."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6017,10 +6123,17 @@ def log_bot_status(status: str, exchange_status: str, telegram_status: str, data
         conn.close()
     except Exception as exc:
         logger.error("Error logging bot status: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_api_event(endpoint: str, success: bool, latency_ms: Optional[float], details: Optional[Dict[str, Any]] = None) -> None:
     """Record exchange or API interactions."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6036,10 +6149,17 @@ def log_api_event(endpoint: str, success: bool, latency_ms: Optional[float], det
         conn.close()
     except Exception as exc:
         logger.error("Error logging API event: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_telegram_event(success: bool, message: str, error: str = "") -> None:
     """Persist Telegram delivery attempts."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6055,6 +6175,12 @@ def log_telegram_event(success: bool, message: str, error: str = "") -> None:
         conn.close()
     except Exception as exc:
         logger.error("Error logging Telegram event: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 DEFAULT_TELEGRAM_SETTINGS = {
@@ -6072,6 +6198,7 @@ DEFAULT_TELEGRAM_SETTINGS = {
 def get_telegram_settings() -> Dict[str, bool]:
     """Retrieve persisted user notification category toggles."""
     settings = dict(DEFAULT_TELEGRAM_SETTINGS)
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6085,11 +6212,18 @@ def get_telegram_settings() -> Dict[str, bool]:
                 settings[str(k)] = str(v).lower() in ("true", "1", "yes")
     except Exception as exc:
         logger.debug("Could not fetch telegram_settings: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return settings
 
 
 def update_telegram_settings(new_settings: Dict[str, bool]) -> bool:
     """Update persisted user notification category toggles."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6109,10 +6243,17 @@ def update_telegram_settings(new_settings: Dict[str, bool]) -> bool:
     except Exception as exc:
         logger.error("Failed to update telegram_settings: %s", exc)
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_appearance_settings() -> Optional[Dict[str, Any]]:
     """Retrieve persisted terminal appearance & theme configuration."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6125,11 +6266,18 @@ def get_appearance_settings() -> Optional[Dict[str, Any]]:
                 return json.loads(config_str)
     except Exception as exc:
         logger.debug("Could not fetch appearance settings: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return None
 
 
 def save_appearance_settings(appearance_config: Dict[str, Any]) -> bool:
     """Save custom appearance & theme configuration to SQLite."""
+    conn = None
     try:
         theme_id = appearance_config.get("themeId", "custom")
         theme_name = appearance_config.get("name", "Custom Theme")
@@ -6155,10 +6303,17 @@ def save_appearance_settings(appearance_config: Dict[str, Any]) -> bool:
     except Exception as exc:
         logger.error("Failed to save appearance settings: %s", exc)
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def reset_appearance_settings() -> bool:
     """Reset appearance settings back to factory default."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6169,10 +6324,17 @@ def reset_appearance_settings() -> bool:
     except Exception as exc:
         logger.error("Failed to reset appearance settings: %s", exc)
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_trade_journal_review(trade_id: int) -> Optional[Dict[str, Any]]:
     """Retrieve human review, notes, and tags for a specific trade."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6219,11 +6381,18 @@ def get_trade_journal_review(trade_id: int) -> Optional[Dict[str, Any]]:
             }
     except Exception as exc:
         logger.debug("Error getting trade journal review for %s: %s", trade_id, exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return None
 
 
 def save_trade_journal_review(trade_id: int, review_data: Dict[str, Any]) -> bool:
     """Save or update human review notes, mistakes, lessons, and tags for a completed trade."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6293,11 +6462,18 @@ def save_trade_journal_review(trade_id: int, review_data: Dict[str, Any]) -> boo
     except Exception as exc:
         logger.error("Failed to save trade journal review for %s: %s", trade_id, exc)
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_all_trade_journal_reviews() -> Dict[int, Dict[str, Any]]:
     """Retrieve all human trade reviews indexed by trade_id."""
     reviews = {}
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6342,12 +6518,19 @@ def get_all_trade_journal_reviews() -> Dict[int, Dict[str, Any]]:
             }
     except Exception as exc:
         logger.debug("Error getting all trade journal reviews: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return reviews
 
 
 def get_all_playbooks() -> List[Dict[str, Any]]:
     """Retrieve all defined trading playbooks."""
     playbooks = []
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6371,11 +6554,18 @@ def get_all_playbooks() -> List[Dict[str, Any]]:
             })
     except Exception as exc:
         logger.debug("Error getting playbooks: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return playbooks
 
 
 def save_playbook(playbook_data: Dict[str, Any]) -> bool:
     """Save or update a trading playbook."""
+    conn = None
     try:
         pb_id = playbook_data.get("id") or f"pb-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
         name = playbook_data.get("name", "Untitled Playbook")
@@ -6417,6 +6607,12 @@ def save_playbook(playbook_data: Dict[str, Any]) -> bool:
     except Exception as exc:
         logger.error("Failed to save playbook: %s", exc)
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_telegram_delivery(
@@ -6430,6 +6626,7 @@ def log_telegram_delivery(
     recipient: str = "",
 ) -> None:
     """Log detailed telegram delivery attempt to telegram_logs."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6451,25 +6648,37 @@ def log_telegram_delivery(
             ),
         )
         conn.commit()
-        conn.close()
     except Exception as exc:
         # Fallback to basic columns if needed
+        fallback_conn = None
         try:
-            conn = get_connection()
-            cursor = conn.cursor()
+            fallback_conn = get_connection()
+            cursor = fallback_conn.cursor()
             now_str = datetime.now(timezone.utc).isoformat()
             cursor.execute(
                 "INSERT INTO telegram_logs (timestamp, success, message, error) VALUES (?, ?, ?, ?)",
                 (now_str, 1 if status == "SENT" else 0, message[:400], error[:400]),
             )
-            conn.commit()
-            conn.close()
+            fallback_conn.commit()
         except Exception as e2:
             logger.debug("Failed logging telegram delivery fallback: %s (orig: %s)", e2, exc)
+        finally:
+            if fallback_conn is not None:
+                try:
+                    fallback_conn.close()
+                except Exception:
+                    pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_telegram_logs(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
     """Retrieve recent telegram audit logs."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6483,10 +6692,17 @@ def get_telegram_logs(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
     except Exception as exc:
         logger.error("Failed to query telegram_logs: %s", exc)
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_bot_activity(bot_id: str, event_type: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
     """Log plain-language granular bot execution event and update last_checked_at timestamp."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6506,6 +6722,12 @@ def log_bot_activity(bot_id: str, event_type: str, message: str, details: Option
         conn.close()
     except Exception as exc:
         logger.error(f"Error logging bot activity for {bot_id}: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_event(event_type: str, message: str, level: str = "INFO", details: Optional[Dict[str, Any]] = None) -> None:
@@ -6515,6 +6737,7 @@ def log_event(event_type: str, message: str, level: str = "INFO", details: Optio
 
 def get_bot_activity_logs(bot_id: str, limit: int = 30) -> list[Dict[str, Any]]:
     """Fetch recent granular bot activity log entries for a bot instance."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6530,6 +6753,12 @@ def get_bot_activity_logs(bot_id: str, limit: int = 30) -> list[Dict[str, Any]]:
     except Exception as exc:
         logger.error(f"Error fetching bot activity logs for {bot_id}: {exc}")
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_bot_decision(
@@ -6550,6 +6779,7 @@ def log_bot_decision(
     candle_timestamp: Optional[str] = None
 ) -> None:
     """Log complete plain-language decision breakdown for every evaluation cycle (candle close)."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6580,10 +6810,17 @@ def log_bot_decision(
     except Exception as exc:
 
         logger.error(f"Error logging bot decision for {bot_id}: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_bot_decisions(bot_id: str, limit: int = 50) -> list[Dict[str, Any]]:
     """Fetch recent decision log entries for a specific bot instance."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6599,10 +6836,17 @@ def get_bot_decisions(bot_id: str, limit: int = 50) -> list[Dict[str, Any]]:
     except Exception as exc:
         logger.error(f"Error fetching bot decisions for {bot_id}: {exc}")
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_bot_strategy_diagnosis(bot_id: str) -> Dict[str, Any]:
     """Generates plain-language explanation analyzing recent evaluation cycles and why trades are/aren't happening."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6659,6 +6903,12 @@ def get_bot_strategy_diagnosis(bot_id: str) -> Dict[str, Any]:
             "threshold_pct": 75.0,
             "summary": "Actively scanning market cycles..."
         }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_system_health(
@@ -6673,6 +6923,7 @@ def log_system_health(
     status: str,
 ) -> None:
     """Persist a health snapshot containing runtime and connectivity metrics."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6688,6 +6939,12 @@ def log_system_health(
         conn.close()
     except Exception as exc:
         logger.error("Error logging system health: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_daily_statistics(stats: Dict[str, Any]) -> None:
@@ -6745,6 +7002,7 @@ def backup_database() -> Optional[Path]:
 
 def check_database_integrity() -> Tuple[bool, str]:
     """Run a SQLite integrity check and return the status."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -6756,6 +7014,12 @@ def check_database_integrity() -> Tuple[bool, str]:
     except Exception as exc:
         logger.error("Database integrity check failed: %s", exc)
         return False, str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_todays_pnl(symbol: str = config.SYMBOL) -> float:
@@ -6943,6 +7207,7 @@ def reconcile_stale_bot_statuses() -> Dict[str, Any]:
 
 def seed_default_bots_if_empty() -> int:
     """Seeds default standard bot fleet if bot_instances is empty."""
+    conn = None
     try:
         count_row = safe_query_one("SELECT COUNT(*) as c FROM bot_instances WHERE COALESCE(is_deleted, 0) = 0")
         if count_row and count_row["c"] > 0:
@@ -7021,6 +7286,12 @@ def seed_default_bots_if_empty() -> int:
     except Exception as e:
         logger.warning(f"Default bot fleet seed notice: {e}")
         return 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 
@@ -7106,11 +7377,13 @@ def compute_bot_health(
         dec_row = dict(latest_decisions[bot_id]) if latest_decisions[bot_id] else None
     elif bot_dict is None:
         conn = get_connection()
-        c = conn.cursor()
-        c.execute("SELECT price, timestamp, reason, indicators_json FROM bot_decision_logs WHERE bot_id = ? ORDER BY id DESC LIMIT 1", (bot_id,))
-        row = c.fetchone()
-        dec_row = dict(row) if row else None
-        conn.close()
+        try:
+            c = conn.cursor()
+            c.execute("SELECT price, timestamp, reason, indicators_json FROM bot_decision_logs WHERE bot_id = ? ORDER BY id DESC LIMIT 1", (bot_id,))
+            row = c.fetchone()
+            dec_row = dict(row) if row else None
+        finally:
+            conn.close()
 
     if dec_row:
         last_logged_price = float(dec_row["price"]) if dec_row.get("price") else None
@@ -7379,6 +7652,7 @@ def audit_and_clean_db() -> Dict[str, Any]:
 def get_indicator_profiles() -> list[Dict[str, Any]]:
     """Fetch all saved indicator profiles."""
     results = []
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -7391,11 +7665,18 @@ def get_indicator_profiles() -> list[Dict[str, Any]]:
         conn.close()
     except Exception as exc:
         logger.error(f"Error fetching indicator profiles: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return results
 
 
 def get_indicator_profile_by_id(profile_id: str) -> Optional[Dict[str, Any]]:
     """Fetch single indicator profile by ID."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -7408,11 +7689,18 @@ def get_indicator_profile_by_id(profile_id: str) -> Optional[Dict[str, Any]]:
             return d
     except Exception as exc:
         logger.error(f"Error fetching profile {profile_id}: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return None
 
 
 def save_indicator_profile(profile_data: Dict[str, Any]) -> Tuple[bool, str]:
     """Create or update an indicator profile and record version history."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -7466,10 +7754,17 @@ def save_indicator_profile(profile_data: Dict[str, Any]) -> Tuple[bool, str]:
     except Exception as exc:
         logger.error(f"Error saving indicator profile: {exc}")
         return False, str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_bot_indicator_profile(bot_id: str) -> Optional[Dict[str, Any]]:
     """Retrieve active indicator profile assigned to a specific bot instance."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -7489,11 +7784,18 @@ def get_bot_indicator_profile(bot_id: str) -> Optional[Dict[str, Any]]:
             return d
     except Exception as exc:
         logger.error(f"Error fetching bot indicator profile for {bot_id}: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return get_indicator_profile_by_id("profile-btc-15m-trend")
 
 
 def apply_profile_to_bot(bot_id: str, profile_id: str) -> bool:
     """Assign an indicator profile to a bot instance."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -7505,11 +7807,18 @@ def apply_profile_to_bot(bot_id: str, profile_id: str) -> bool:
     except Exception as exc:
         logger.error(f"Error applying profile {profile_id} to bot {bot_id}: {exc}")
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_scenario_profiles() -> list[Dict[str, Any]]:
     """Retrieve scenario profiles, auto-seeding default market scenarios if table is empty."""
     results = []
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -7541,11 +7850,18 @@ def get_scenario_profiles() -> list[Dict[str, Any]]:
         conn.close()
     except Exception as exc:
         logger.error(f"Error fetching scenario profiles: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return results
 
 
 def save_bot_indicators(bot_id: str, indicators: list) -> bool:
     """Update indicators configuration inside bot_instances.config_json for a specific bot instance."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -7577,6 +7893,12 @@ def save_bot_indicators(bot_id: str, indicators: list) -> bool:
     except Exception as exc:
         logger.error("Error saving bot indicators for %s: %s", bot_id, exc)
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def cleanup_bot_instances() -> Dict[str, Any]:
@@ -7590,6 +7912,7 @@ def cleanup_bot_instances() -> Dict[str, Any]:
         "removed_bots": [],
         "error": None
     }
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -7612,12 +7935,19 @@ def cleanup_bot_instances() -> Dict[str, Any]:
     except Exception as exc:
         logger.error(f"Error during bot instances cleanup: {exc}")
         report["error"] = str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     return report
 
 
 def seed_indicator_configs_if_needed() -> None:
     """Seed default indicator configuration records and presets from universal schemas if not present."""
+    conn = None
     try:
         from src.indicator_schema import UNIVERSAL_INDICATOR_SCHEMAS, UNIVERSAL_INDICATOR_PRESETS
         conn = get_connection()
@@ -7683,11 +8013,18 @@ def seed_indicator_configs_if_needed() -> None:
         conn.close()
     except Exception as exc:
         logger.error(f"Error seeding indicator configs: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_all_indicator_configs() -> list[Dict[str, Any]]:
     """Retrieve all indicator configuration records from DB enriched with schema definitions."""
     results = []
+    conn = None
     try:
         seed_indicator_configs_if_needed()
         from src.indicator_schema import UNIVERSAL_INDICATOR_SCHEMAS
@@ -7717,6 +8054,12 @@ def get_all_indicator_configs() -> list[Dict[str, Any]]:
         conn.close()
     except Exception as exc:
         logger.error(f"Error fetching indicator configs: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return results
 
 
@@ -8315,6 +8658,7 @@ def save_indicator_preset(name: str, config_dict: Dict[str, Any], category: str 
 
 def delete_indicator_preset(preset_id: str) -> Tuple[bool, str]:
     """Delete a user custom preset (system presets protected)."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -8334,10 +8678,17 @@ def delete_indicator_preset(preset_id: str) -> Tuple[bool, str]:
     except Exception as exc:
         logger.error(f"Error deleting preset: {exc}")
         return False, str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def apply_indicator_preset(preset_name_or_id: str) -> Tuple[bool, str]:
     """Apply a preset configuration to indicator_configs table."""
+    conn = None
     try:
         presets = get_indicator_presets()
         target: Optional[Dict[str, Any]] = None
@@ -8400,6 +8751,12 @@ def apply_indicator_preset(preset_name_or_id: str) -> Tuple[bool, str]:
     except Exception as exc:
         logger.error(f"Error applying indicator preset {preset_name_or_id}: {exc}")
         return False, str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def bulk_upsert_market_universe(instruments: list[Dict[str, Any]]) -> Tuple[int, int]:
@@ -8752,6 +9109,7 @@ def batch_update_universe_controls(
     Executes server-side SQL batch activation/deactivation for market universe categories
     (e.g., 'ALL INDIAN STOCKS', 'ALL CRYPTO', 'ALL FOREX', 'ALL INDICES', 'HIGH VOLATILITY').
     """
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -8798,6 +9156,12 @@ def batch_update_universe_controls(
     except Exception as exc:
         logger.error(f"Error in batch_update_universe_controls: {exc}")
         return False, 0, str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # =============================================================================
@@ -8971,6 +9335,7 @@ DEFAULT_RISK_PROFILES = {
 
 def seed_risk_profiles_and_rules_if_needed():
     """Seeds default risk profiles, rules, and global limits into SQLite."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9034,10 +9399,17 @@ def seed_risk_profiles_and_rules_if_needed():
         conn.close()
     except Exception as e:
         logger.error(f"Error seeding risk profiles/rules: {e}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_all_risk_profiles() -> List[Dict[str, Any]]:
     """Fetches all risk profiles from the database."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9063,10 +9435,17 @@ def get_all_risk_profiles() -> List[Dict[str, Any]]:
     except Exception as e:
         logger.error(f"Error fetching risk profiles: {e}")
         return list(DEFAULT_RISK_PROFILES.values())
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_risk_profile(profile_id: str) -> Optional[Dict[str, Any]]:
     """Fetches single risk profile by ID."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9090,10 +9469,17 @@ def get_risk_profile(profile_id: str) -> Optional[Dict[str, Any]]:
     except Exception as e:
         logger.error(f"Error fetching profile {profile_id}: {e}")
         return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def save_risk_profile(data: Dict[str, Any]) -> Tuple[bool, str]:
     """Creates or updates a risk profile in SQLite."""
+    conn = None
     try:
         p_id = data.get("profile_id") or data.get("name", "").lower().replace(" ", "_")
         name = data.get("name", "Custom Profile")
@@ -9123,10 +9509,17 @@ def save_risk_profile(data: Dict[str, Any]) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error saving risk profile: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def delete_risk_profile(profile_id: str) -> Tuple[bool, str]:
     """Deletes custom risk profile (system profiles protected)."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9147,10 +9540,17 @@ def delete_risk_profile(profile_id: str) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error deleting profile {profile_id}: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def set_default_risk_profile(profile_id: str) -> Tuple[bool, str]:
     """Marks chosen profile as default and synchronizes active limits."""
+    conn = None
     try:
         p = get_risk_profile(profile_id)
         if not p:
@@ -9172,10 +9572,17 @@ def set_default_risk_profile(profile_id: str) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error setting default profile {profile_id}: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_all_risk_rules() -> List[Dict[str, Any]]:
     """Fetches all visual risk rules."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9203,10 +9610,17 @@ def get_all_risk_rules() -> List[Dict[str, Any]]:
     except Exception as e:
         logger.error(f"Error fetching risk rules: {e}")
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def save_risk_rule(data: Dict[str, Any]) -> Tuple[bool, str]:
     """Saves or updates visual risk rule in SQLite."""
+    conn = None
     try:
         r_id = data.get("rule_id") or f"rule_{uuid.uuid4().hex[:8]}"
         name = data.get("name", "Custom Rule")
@@ -9235,10 +9649,17 @@ def save_risk_rule(data: Dict[str, Any]) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error saving risk rule: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def delete_risk_rule(rule_id: str) -> Tuple[bool, str]:
     """Deletes a risk rule."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -9249,10 +9670,17 @@ def delete_risk_rule(rule_id: str) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error deleting risk rule {rule_id}: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def toggle_risk_rule(rule_id: str, enabled: bool) -> Tuple[bool, bool]:
     """Toggles enabled state of a risk rule."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -9263,10 +9691,17 @@ def toggle_risk_rule(rule_id: str, enabled: bool) -> Tuple[bool, bool]:
     except Exception as e:
         logger.error(f"Error toggling risk rule {rule_id}: {e}")
         return False, enabled
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_active_risk_limits() -> Dict[str, Any]:
     """Returns the authoritative active risk limits."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9280,10 +9715,17 @@ def get_active_risk_limits() -> Dict[str, Any]:
     except Exception as e:
         logger.error(f"Error fetching active risk limits: {e}")
         return DEFAULT_RISK_PROFILES["balanced"]["config"]
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def save_active_risk_limits(limits_dict: Dict[str, Any]) -> bool:
     """Updates active risk limits in SQLite."""
+    conn = None
     try:
         now_str = datetime.now(timezone.utc).isoformat()
         conn = get_connection()
@@ -9298,6 +9740,12 @@ def save_active_risk_limits(limits_dict: Dict[str, Any]) -> bool:
     except Exception as e:
         logger.error(f"Error saving active risk limits: {e}")
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 save_risk_limits = save_active_risk_limits
@@ -9312,6 +9760,7 @@ def log_risk_event(
     details: Optional[Dict[str, Any]] = None
 ) -> bool:
     """Logs real-time risk events to the database and global audit queue."""
+    conn = None
     try:
         now_str = datetime.now(timezone.utc).isoformat()
         conn = get_connection()
@@ -9330,10 +9779,17 @@ def log_risk_event(
     except Exception as e:
         logger.error(f"Error logging risk event: {e}")
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_risk_events(limit: int = 50, event_type: Optional[str] = None) -> List[Dict[str, Any]]:
     """Queries risk events history."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9361,6 +9817,12 @@ def get_risk_events(limit: int = 50, event_type: Optional[str] = None) -> List[D
     except Exception as e:
         logger.error(f"Error fetching risk events: {e}")
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # =============================================================================
@@ -9502,6 +9964,7 @@ DEFAULT_BOT_GROUPS = [
 
 def seed_bot_templates_and_groups_if_needed() -> None:
     """Seeds pre-configured bot templates and logical bot groups if tables are empty."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9546,10 +10009,17 @@ def seed_bot_templates_and_groups_if_needed() -> None:
         conn.close()
     except Exception as e:
         logger.error(f"Error seeding bot templates and groups: {e}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_all_bot_templates() -> List[Dict[str, Any]]:
     """Fetches all active bot templates."""
+    conn = None
     try:
         seed_bot_templates_and_groups_if_needed()
         conn = get_connection()
@@ -9584,10 +10054,17 @@ def get_all_bot_templates() -> List[Dict[str, Any]]:
     except Exception as e:
         logger.error(f"Error fetching bot templates: {e}")
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_bot_template(template_id: str) -> Optional[Dict[str, Any]]:
     """Fetches single bot template by ID."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9619,10 +10096,17 @@ def get_bot_template(template_id: str) -> Optional[Dict[str, Any]]:
     except Exception as e:
         logger.error(f"Error fetching bot template {template_id}: {e}")
         return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def save_bot_template(data: Dict[str, Any]) -> Tuple[bool, str]:
     """Creates or updates a bot template."""
+    conn = None
     try:
         template_id = data.get("template_id") or f"tpl_{uuid.uuid4().hex[:8]}"
         name = data.get("name", "").strip()
@@ -9666,10 +10150,17 @@ def save_bot_template(data: Dict[str, Any]) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error saving bot template: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def delete_bot_template(template_id: str) -> Tuple[bool, str]:
     """Deletes a bot template."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -9680,10 +10171,17 @@ def delete_bot_template(template_id: str) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error deleting bot template {template_id}: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_all_bot_groups() -> List[Dict[str, Any]]:
     """Fetches all bot groups with member bots count and aggregate statuses."""
+    conn = None
     try:
         seed_bot_templates_and_groups_if_needed()
         conn = get_connection()
@@ -9735,10 +10233,17 @@ def get_all_bot_groups() -> List[Dict[str, Any]]:
     except Exception as e:
         logger.error(f"Error fetching bot groups: {e}")
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def save_bot_group(data: Dict[str, Any]) -> Tuple[bool, str]:
     """Creates or updates a bot group."""
+    conn = None
     try:
         name = data.get("name", "").strip()
         if not name:
@@ -9768,10 +10273,17 @@ def save_bot_group(data: Dict[str, Any]) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error saving bot group: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def delete_bot_group(group_id_or_name: str) -> Tuple[bool, str]:
     """Deletes a bot group and resets bot assignments to 'Unassigned'."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -9790,10 +10302,17 @@ def delete_bot_group(group_id_or_name: str) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error deleting bot group: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_paper_portfolio_overview() -> Dict[str, Any]:
     """Calculates comprehensive paper trading account metrics."""
+    conn = None
     try:
         conn = get_connection()
         conn.row_factory = sqlite3.Row
@@ -9857,10 +10376,17 @@ def get_paper_portfolio_overview() -> Dict[str, Any]:
             "open_positions": [],
             "recent_trades": []
         }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def reset_paper_sandbox() -> Tuple[bool, str]:
     """Resets paper trading history cleanly while preserving bot definitions."""
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -9882,6 +10408,12 @@ def reset_paper_sandbox() -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Error resetting paper sandbox: {e}")
         return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_standard_bot_event(
@@ -11964,52 +12496,61 @@ def reconcile_startup_bot_states() -> Dict[str, Any]:
     Authoritative startup reconciliation:
     Audits all bot instances in database against OS processes.
     If a bot is marked RUNNING or PAUSED but its OS process is dead,
-    gracefully updates status to STOPPED to eliminate state contradictions.
+    gracefully updates status to STOPPED in a single batch transaction.
     """
     reconciled = []
-    bots = safe_query("SELECT id, name, status, process_id FROM bot_instances WHERE COALESCE(is_deleted, 0) = 0")
+    dead_ids = []
+    bots = safe_query(
+        "SELECT id, name, status, process_id FROM bot_instances WHERE COALESCE(is_deleted, 0) = 0 AND status IN ('RUNNING', 'PAUSED', 'STARTING', 'RESUMING')"
+    )
     for b in bots:
         b_id = b["id"]
         status = b.get("status", "STOPPED")
         pid_str = b.get("process_id", "")
 
-        if status in ["RUNNING", "PAUSED", "STARTING", "RESUMING"]:
-            # Quant Wizard / BotEngine bots run as in-process threads, not separate OS processes
-            if b_id.startswith("BOT-"):
-                continue
+        # Quant Wizard / BotEngine bots run as in-process threads, not separate OS processes
+        if b_id.startswith("BOT-"):
+            continue
 
-            is_alive = False
-            if pid_str and pid_str.isdigit():
-                pid = int(pid_str)
-                try:
-                    import importlib
-                    psutil_mod = importlib.import_module("psutil")
-                    if psutil_mod.pid_exists(pid):
-                        proc = psutil_mod.Process(pid)
-                        if proc.is_running() and proc.status() != getattr(psutil_mod, "STATUS_ZOMBIE", "zombie"):
-                            is_alive = True
-                except Exception:
-                    # Fallback on OS kill 0
-                    try:
-                        import os
-                        os.kill(pid, 0)
+        is_alive = False
+        if pid_str and str(pid_str).isdigit():
+            pid = int(pid_str)
+            try:
+                import importlib
+                psutil_mod = importlib.import_module("psutil")
+                if psutil_mod.pid_exists(pid):
+                    proc = psutil_mod.Process(pid)
+                    if proc.is_running() and proc.status() != getattr(psutil_mod, "STATUS_ZOMBIE", "zombie"):
                         is_alive = True
-                    except Exception:
-                        is_alive = False
+            except Exception:
+                # Fallback on OS kill 0
+                try:
+                    os.kill(pid, 0)
+                    is_alive = True
+                except Exception:
+                    is_alive = False
 
-            if not is_alive:
-                safe_execute(
-                    "UPDATE bot_instances SET status = 'STOPPED', desired_state = 'STOPPED', process_id = '', lease_token = '', stuck_explanation = 'Process terminated during server restart' WHERE id = ?",
-                    (b_id,)
-                )
-                release_bot_worker_lease(b_id)
-                reconciled.append({
-                    "bot_id": b_id,
-                    "name": b.get("name"),
-                    "old_status": status,
-                    "new_status": "STOPPED",
-                    "reason": "Process was not running on startup"
-                })
+        if not is_alive:
+            dead_ids.append((b_id,))
+            reconciled.append({
+                "bot_id": b_id,
+                "name": b.get("name"),
+                "old_status": status,
+                "new_status": "STOPPED",
+                "reason": "Process was not running on startup"
+            })
+
+    if dead_ids:
+        with get_db_transaction() as conn:
+            cursor = conn.cursor()
+            cursor.executemany(
+                "UPDATE bot_instances SET status = 'STOPPED', desired_state = 'STOPPED', process_id = '', lease_token = '', stuck_explanation = 'Process terminated during server restart' WHERE id = ?",
+                dead_ids,
+            )
+            cursor.executemany(
+                "DELETE FROM bot_worker_leases WHERE bot_id = ?",
+                dead_ids,
+            )
 
     logger.info(f"Bot state startup reconciliation finished: {len(reconciled)} bot(s) reconciled to STOPPED.")
     return {
@@ -13440,13 +13981,7 @@ def log_security_audit_event(
     )
 
     try:
-        t = threading.Thread(
-            target=safe_execute,
-            args=(sql, params),
-            name=f"audit-{event_id}",
-            daemon=True
-        )
-        t.start()
+        _get_audit_executor().submit(safe_execute, sql, params)
     except Exception as exc:
         logger.warning("Failed to dispatch async security audit event: %s", exc)
         safe_execute(sql, params)

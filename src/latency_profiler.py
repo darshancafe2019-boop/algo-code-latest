@@ -55,6 +55,7 @@ class TradeLatencyContext:
         }
 
         # Persist to trade_latencies table
+        conn = None
         try:
             now_iso = datetime.now(timezone.utc).isoformat()
             conn = db.get_connection()
@@ -84,9 +85,14 @@ class TradeLatencyContext:
                 )
             )
             conn.commit()
-            conn.close()
         except Exception as e:
             logger.error(f"Error persisting trade latency: {e}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         return self.latencies_ms
 

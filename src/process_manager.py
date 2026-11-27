@@ -668,9 +668,17 @@ class MultiBotManager:
     def __init__(self):
         self.managers: Dict[str, BotProcessManager] = {}
         self._lock = threading.Lock()
+        self._startup_reconciled = False
+        if not (getattr(config, "IS_POSTGRES", False) and getattr(config, "IS_PRODUCTION", False) and not os.environ.get("PYTEST_CURRENT_TEST")):
+            self.reconcile_startup()
+
+    def reconcile_startup(self) -> None:
+        if self._startup_reconciled:
+            return
         try:
             from src.db import reconcile_startup_bot_states
             reconcile_startup_bot_states()
+            self._startup_reconciled = True
         except Exception as e:
             logger.warning(f"Startup bot state reconciliation notice: {e}")
 
